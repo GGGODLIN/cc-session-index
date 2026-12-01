@@ -2513,6 +2513,14 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
   return found
 
 
+def search_note(found, k):
+  # Search hits kept being reported as call or usage counts; point readers at the structured call stream.
+  tail = 'count real tool calls with: ccsi events --kind tool_call --tool <Tool> (Skill calls carry a "skill" field)'
+  if found:
+    return f"ccsi: the hits above are text matches (at most {k} shown), not call counts; {tail}"
+  return f"ccsi: no text match is not proof of zero calls; {tail}"
+
+
 def cmd_search(args):
   if args.k < 0:
     sys.exit("query error: -k must be >= 0")
@@ -2539,6 +2547,7 @@ def cmd_search(args):
                               "text, path UNINDEXED, ts UNINDEXED, role UNINDEXED, tokenize='trigram')")
         search_legacy(db, args, fts_query, short_tokens)
     print("(no hits)")
+    print(search_note(0, args.k), file=sys.stderr)
     return
   try:
     with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -2573,6 +2582,7 @@ def cmd_search(args):
     sys.exit(f"ccsi: index database is corrupted or unreadable ({exc}); run ccsi index to rebuild")
   if not found:
     print("(no hits)")
+  print(search_note(found, args.k), file=sys.stderr)
 
 
 _EVENTS_PARALLEL_MIN_FILES = 8

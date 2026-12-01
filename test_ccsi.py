@@ -48,6 +48,13 @@ def run_ccsi(home, *args, check=True, extra_env=None, script=SCRIPT, timeout=20,
   )
 
 
+SEARCH_NOTE_PREFIXES = ("ccsi: the hits above are text matches", "ccsi: no text match is not proof")
+
+
+def without_search_note(stderr):
+  return "".join(line for line in stderr.splitlines(keepends=True) if not line.startswith(SEARCH_NOTE_PREFIXES))
+
+
 def cc_session(home, name, text):
   path = home / ".claude/projects/probe" / f"{name}.jsonl"
   path.parent.mkdir(parents=True, exist_ok=True)
@@ -330,6 +337,32 @@ class PruneDeletedSessionsTest(unittest.TestCase):
       self.assertEqual(run_ccsi(home, "search", "restoreneedle").stdout, initial)
 
 
+class SearchNoteTest(unittest.TestCase):
+  def test_search_tells_the_reader_that_hits_are_text_matches_not_calls(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      cc_session(home, "note", "noteneedle appears here")
+      run_ccsi(home, "index")
+
+      found = run_ccsi(home, "search", "noteneedle", "-k", "3")
+      self.assertIn("note.jsonl", found.stdout)
+      self.assertNotIn("ccsi events", found.stdout)
+      self.assertIn("text matches", found.stderr)
+      self.assertIn("at most 3", found.stderr)
+      self.assertIn("ccsi events --kind tool_call --tool", found.stderr)
+
+      missing = run_ccsi(home, "search", "absentneedle")
+      self.assertEqual(missing.stdout, "(no hits)\n")
+      self.assertIn("not proof of zero calls", missing.stderr)
+      self.assertIn("ccsi events --kind tool_call --tool", missing.stderr)
+
+  def test_query_errors_do_not_add_the_note(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      bad = run_ccsi(Path(tmp), "search", "ab", check=False)
+      self.assertEqual(bad.returncode, 2)
+      self.assertNotIn("ccsi events", bad.stderr)
+
+
 class SearchEquivalenceTest(unittest.TestCase):
   def test_same_corpus_has_identical_legacy_and_contentless_stdout(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -431,7 +464,7 @@ class IndexSafetyTest(unittest.TestCase):
         result = run_ccsi(home, "search", "sharedreadneedle")
         self.assertIn(available.name, result.stdout)
         self.assertNotIn(blocked.name, result.stdout)
-        self.assertEqual(result.stderr, "")
+        self.assertEqual(without_search_note(result.stderr), "")
       finally:
         blocked.chmod(0o600)
 
@@ -569,7 +602,7 @@ class SearchQueryTest(unittest.TestCase):
           expected = run_ccsi(home, "search", query, check=False, script=LEGACY_SCRIPT, extra_env=old_env)
           result = run_ccsi(home, "search", query, check=False)
           self.assertEqual(expected.returncode, code)
-          self.assertEqual((result.returncode, result.stdout, result.stderr),
+          self.assertEqual((result.returncode, result.stdout, without_search_note(result.stderr)),
                            (expected.returncode, expected.stdout, expected.stderr))
   def test_queries_with_fts_punctuation_match_literally(self):
     with tempfile.TemporaryDirectory() as tmp:
