@@ -172,15 +172,21 @@ class ContentlessUpgradeTest(unittest.TestCase):
       old = run_ccsi(home, "search", "indexedversionneedle").stdout
       self.assertIn(">>>indexedversionneedle<<<", old)
       future = home / "ccsi-next.py"
-      script = SCRIPT.read_text().replace("EXTRACTOR_VERSION = 1", "EXTRACTOR_VERSION = 2", 1)
-      old_mapping = "EXTRACTORS = {1: extract_rows}"
-      next_mapping = """def next_extract_rows(path, vendor=None, records=None):
+      # derive the bump from the shipped version so a real extractor upgrade does not break this test
+      src = SCRIPT.read_text()
+      current = next(int(line.split("=", 1)[1]) for line in src.splitlines()
+                     if line.startswith("EXTRACTOR_VERSION = "))
+      script = src.replace(f"EXTRACTOR_VERSION = {current}", f"EXTRACTOR_VERSION = {current + 1}", 1)
+      next_extractor = f"""def next_extract_rows(path, vendor=None, records=None):
   return [(text + ' nextversion', source, ts, role)
-          for text, source, ts, role in extract_rows(path, vendor, records)]
+          for text, source, ts, role in EXTRACTORS[{current}](path, vendor, records)]
 
 
-EXTRACTORS = {1: extract_rows, 2: next_extract_rows}"""
-      future.write_text(script.replace(old_mapping, next_mapping, 1))
+EXTRACTORS[{current + 1}] = next_extract_rows
+
+
+if __name__ == "__main__":"""
+      future.write_text(script.replace('\nif __name__ == "__main__":', "\n" + next_extractor, 1))
       self.assertEqual(run_ccsi(home, "search", "indexedversionneedle", script=future).stdout, old)
       rebuild = run_ccsi(home, "index", script=future)
       self.assertIn("updated=1 failed=0 rows=1 ", rebuild.stdout)
