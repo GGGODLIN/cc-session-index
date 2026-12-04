@@ -153,7 +153,8 @@ def test_short_scan_file_budget_applies_to_v2_indexes(short, extra_files, limit)
         build_index(ccsi)
         rebuilt = cli(ccsi, *options, str(limit), short)
     assert unlimited[0] == 0 and unlimited[1].count("--- [cc]") == extra_files, unlimited
-    assert rebuilt == (0, "(no hits)\n", "")
+    expected = (0, "(no hits)\n", f"{ccsi.search_note(False, 0)}\n")
+    assert rebuilt == expected
     assert bounded == rebuilt
 
 
@@ -211,7 +212,7 @@ def test_argumentless_tool_calls_are_visible_as_events_but_not_indexed(tool_suff
         assert code == 0, err
         assert {json.loads(event)["vendor"] for event in events.splitlines()} == {"cc", "codex", "pi"}
         results = {vendor: cli(ccsi, "search", "--vendor", vendor, tool) for vendor in ccsi.VENDORS}
-    assert results == dict.fromkeys(results, (0, "(no hits)\n", ""))
+    assert results == dict.fromkeys(results, (0, "(no hits)\n", f"{ccsi.search_note(False, 0)}\n"))
 
 
 @PROPERTY
