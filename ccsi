@@ -2521,6 +2521,25 @@ def search_note(found, k):
   return f"ccsi: no text match is not proof of zero calls; {tail}"
 
 
+def search_index(db, args, fts_query, short_tokens):
+  version = schema_version(db)
+  if version < SCHEMA_VERSION:
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'messages'").fetchone():
+      sys.exit("ccsi: index database is empty or corrupted; run ccsi index to rebuild")
+    if fts_query is None:
+      return search_short_scan_legacy(db, args, short_tokens, version)
+    return search_legacy(db, args, fts_query, short_tokens)
+
+  if version == SCHEMA_VERSION and not has_v3_tables(db):
+    sys.exit("ccsi: index database is corrupted or incomplete; run ccsi index to rebuild")
+  extractor = EXTRACTORS.get(indexed_extractor_version(db)) if version == SCHEMA_VERSION else None
+  if extractor is None:
+    sys.exit("ccsi: incompatible index version. Run ccsi index or use the matching ccsi version.")
+  if fts_query is None:
+    return search_short_scan_contentless(db, extractor, args, short_tokens)
+  return search_contentless(db, extractor, args, fts_query, short_tokens)
+
+
 def cmd_search(args):
   if args.k < 0:
     sys.exit("query error: -k must be >= 0")
@@ -2530,11 +2549,9 @@ def cmd_search(args):
     sys.exit("query error: --scan-limit must be >= 0")
   query = " ".join(args.query)
   fts_query, short_tokens = parse_search_query(query)
-  short_scan_tokens = None
   if fts_query is None:
-    if args.short_scan:
-      short_scan_tokens = parse_short_scan_tokens(query)
-    if short_scan_tokens is None:
+    short_tokens = parse_short_scan_tokens(query) if args.short_scan else None
+    if short_tokens is None:
       print(
         f"query error: trigram index requires >=3-char terms (or plain space-separated mixed terms without boolean/quoted <3-char tokens; use --short-scan for 2-char CJK/short-term bounded scan; got: {query})",
         file=sys.stderr,
@@ -2552,30 +2569,7 @@ def cmd_search(args):
   try:
     with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as db:
       db.execute("BEGIN")
-      version = schema_version(db)
-      if short_scan_tokens is not None:
-        if version < SCHEMA_VERSION:
-          if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'messages'").fetchone():
-            sys.exit("ccsi: index database is empty or corrupted; run ccsi index to rebuild")
-          found = search_short_scan_legacy(db, args, short_scan_tokens, version)
-        else:
-          if version == SCHEMA_VERSION and not has_v3_tables(db):
-            sys.exit("ccsi: index database is corrupted or incomplete; run ccsi index to rebuild")
-          extractor = EXTRACTORS.get(indexed_extractor_version(db)) if version == SCHEMA_VERSION else None
-          if extractor is None:
-            sys.exit("ccsi: incompatible index version. Run ccsi index or use the matching ccsi version.")
-          found = search_short_scan_contentless(db, extractor, args, short_scan_tokens)
-      elif version < SCHEMA_VERSION:
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'messages'").fetchone():
-          sys.exit("ccsi: index database is empty or corrupted; run ccsi index to rebuild")
-        found = search_legacy(db, args, fts_query, short_tokens)
-      else:
-        if version == SCHEMA_VERSION and not has_v3_tables(db):
-          sys.exit("ccsi: index database is corrupted or incomplete; run ccsi index to rebuild")
-        extractor = EXTRACTORS.get(indexed_extractor_version(db)) if version == SCHEMA_VERSION else None
-        if extractor is None:
-          sys.exit("ccsi: incompatible index version. Run ccsi index or use the matching ccsi version.")
-        found = search_contentless(db, extractor, args, fts_query, short_tokens)
+      found = search_index(db, args, fts_query, short_tokens)
   except sqlite3.DatabaseError as exc:
     if isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
       sys.exit(f"query error: {exc}")
