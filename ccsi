@@ -2205,6 +2205,28 @@ def query_contentless_hits(db, args, fts_query):
   return query_matches(db, sql + filters + " ORDER BY rank", fts_query, params)
 
 
+def mixed_short_candidates(db, short_tokens):
+  # Only one distinct two-character word can end a row. At least one of
+  # the two must start a trigram, so their union is a safe superset.
+  words = list(dict.fromkeys(t for t in short_tokens if re.fullmatch(r"[一-鿿]{2}", t)))
+  if len(words) < 2:
+    return None
+  db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.short_terms USING fts5vocab(main, messages, instance)")
+  candidates = set()
+  # Stop using this optimization, not the search, for very common words.
+  for word in words[:2]:
+    upper = word[0] + chr(ord(word[1]) + 1)
+    rows = db.execute(
+      "SELECT path_id, ordinal FROM short_terms JOIN message_refs ON mid = doc "
+      "WHERE term >= ? AND term < ?", (word, upper),
+    )
+    for i, row in enumerate(rows):
+      if i == 100000:
+        return None
+      candidates.add(row)
+  return candidates
+
+
 def search_contentless(db, extractor, args, fts_query, short_tokens):
   if args.k == 0:
     return 0
@@ -2215,7 +2237,20 @@ def search_contentless(db, extractor, args, fts_query, short_tokens):
   found = 0
   with closing(sqlite3.connect(":memory:")) as temp:
     temp.execute("CREATE VIRTUAL TABLE excerpts USING fts5(text, tokenize='trigram')")
-    for path_id, path, vendor, ordinal, ts, role, indexed_mtime, indexed_size, indexed_inode in hits:
+    candidates = None
+    for i, hit in enumerate(hits):
+      path_id, path, vendor, ordinal, ts, role, indexed_mtime, indexed_size, indexed_inode = hit
+      # Don't pay for a vocabulary scan when the top few hits suffice.
+      if i == 64 and len(short_tokens) >= 2:
+        candidates = mixed_short_candidates(db, short_tokens)
+      if candidates is not None and (path_id, ordinal) not in candidates and path not in by_path:
+        # An edited source can contain new short words absent from the index.
+        try:
+          st = os.stat(path)
+        except OSError:
+          continue
+        if st.st_ino == indexed_inode and st.st_size == indexed_size and st.st_mtime == indexed_mtime:
+          continue
       if path not in by_path and extractor in (extract_rows, extract_rows_v1) and ts and TS_RAW_RE.match(ts):
         status, payload = resolve_or_prefilter_hit(
           db, dup_cache, path_id, path, vendor, ordinal, ts, role, short_tokens,

@@ -268,6 +268,33 @@ class ChangedSearchSourceTest(unittest.TestCase):
       self.assertIn(">>>codexneedle<<<", old)
       self.assertEqual(run_ccsi(home, "search", "codexneedle").stdout, old)
 
+  def test_mixed_search_skips_irrelevant_reads_and_keeps_tail_and_changed_hits(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      for i in range(200):
+        cc_session(home, f"miss-{i}", "session")
+      cc_session(home, "first-tail", "session 改的文件是哪個")
+      cc_session(home, "second-tail", "哪個 session 改的")
+      cc_session(home, "only-one", "哪個 session")
+      changed = cc_session(home, "changed", "session old")
+      run_ccsi(home, "index")
+      changed.write_text(changed.read_text().replace("session old", "session 哪個文件是後來改的"))
+      args = argparse.Namespace(query=["哪個 session 改的"], k=8, context=0, vendor=None,
+                                short_scan=True, scan_limit=120, exclude_session=[])
+      ccsi = load_ccsi_module()
+      out = io.StringIO()
+      with (
+        mock.patch.object(ccsi, "DB_PATH", db_path_for(home)),
+        mock.patch.object(ccsi, "ROOTS", (("cc", str(home / ".claude/projects")),)),
+        mock.patch.object(os, "pread", wraps=os.pread) as read,
+        redirect_stdout(out), mock.patch("sys.stderr", new=io.StringIO()),
+      ):
+        ccsi.cmd_search(args)
+      self.assertEqual(out.getvalue().count("--- [cc]"), 3)
+      for text in (">>>session<<< 改的文件是哪個", "哪個 >>>session<<< 改的", ">>>session<<< 哪個文件是後來改的"):
+        self.assertIn(text, out.getvalue())
+      self.assertLess(read.call_count, 100, "should not read the source for every irrelevant candidate")
+
   def test_short_term_filter_continues_beyond_the_first_candidates(self):
     with tempfile.TemporaryDirectory() as tmp:
       home = Path(tmp)
