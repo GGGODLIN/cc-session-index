@@ -608,12 +608,12 @@ class IndexSafetyTest(unittest.TestCase):
       self.assertEqual(new_count, 1)
 
 
-def write_codex_rollout(path, session_id="01a0aaaa-0000-7000-8000-000000000001"):
+def write_codex_rollout(path, session_id="01a0aaaa-0000-7000-8000-000000000001", *, user_text="codexneedle please"):
   path.parent.mkdir(parents=True, exist_ok=True)
   rows = [
     {"timestamp": "2026-09-13T00:00:00Z", "type": "session_meta", "payload": {"id": session_id, "cwd": "/tmp/proj", "originator": "Codex Desktop", "source": {"subagent": {"thread_spawn": {"agent_role": "cc_judge"}}}}},
     {"timestamp": "2026-09-13T00:00:01Z", "type": "turn_context", "payload": {"cwd": "/tmp/proj", "model": "gpt-5.6-luna", "effort": "max"}},
-    {"timestamp": "2026-09-13T00:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "codexneedle please"}]}},
+    {"timestamp": "2026-09-13T00:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": user_text}]}},
     {"timestamp": "2026-09-13T00:00:03Z", "type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "arguments": json.dumps({"agent_type": "cc_impl", "message": "do it"})}},
     {"timestamp": "2026-09-13T00:00:04Z", "type": "response_item", "payload": {"type": "function_call_output", "output": "spawned"}},
     {"timestamp": "2026-09-13T00:00:05Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done codexreply"}]}},
@@ -2526,6 +2526,71 @@ sqlite3.connect = connect_with_probe
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("argument --since:", result.stderr)
+
+
+class NestedCodexExtraRootTest(unittest.TestCase):
+  def setUp(self):
+    temp = tempfile.TemporaryDirectory()
+    self.addCleanup(temp.cleanup)
+    self.home = Path(temp.name)
+    claude_home = self.home / "claude"
+    codex_home = self.home / "codex"
+    config_home = self.home / "config"
+    self.env = {
+      "CLAUDE_CONFIG_DIR": str(claude_home),
+      "CODEX_HOME": str(codex_home),
+      "PI_CODING_AGENT_DIR": str(self.home / "pi"),
+      "XDG_CONFIG_HOME": str(config_home),
+    }
+    self.cc = archived_session(claude_home / "projects", "main", "claudeneedle")
+    self.mirror_root = claude_home / "projects/codex"
+    self.rollout = Path("2026/12/01/rollout-x.jsonl")
+    self.mirror = self.mirror_root / self.rollout
+    self.original = codex_home / "sessions" / self.rollout
+    self.original_only = self.original.with_name("rollout-original-only.jsonl")
+    write_codex_rollout(self.mirror, user_text="nestedmirrorneedle")
+    write_codex_rollout(self.original)
+    write_codex_rollout(self.original_only, "01a0bbbb-0000-7000-8000-000000000002")
+    (codex_home / "archived_sessions").mkdir()
+    config = config_home / "cc-session-index/extra-roots"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"codex {self.mirror_root}\n")
+    run_ccsi(self.home, "index", extra_env=self.env)
+
+  def ls(self, vendor, *args):
+    return run_ccsi(self.home, "ls", "--vendor", vendor, *args, check=False, extra_env=self.env)
+
+  def test_lists_mirror_and_original_once_each_as_codex(self):
+    cc = self.ls("cc")
+    self.assertEqual(cc.returncode, 0, cc.stderr)
+    self.assertEqual(cc.stdout.splitlines(), [str(self.cc)])
+
+    codex = self.ls("codex")
+    self.assertEqual(codex.returncode, 0, codex.stderr)
+    self.assertCountEqual(codex.stdout.splitlines(), [str(self.mirror), str(self.original), str(self.original_only)])
+
+  def test_strict_availability_of_the_mirror_only_affects_codex(self):
+    codex = self.ls("codex", "--strict")
+    self.assertEqual(codex.returncode, 0, codex.stderr)
+
+    for present in (True, False):
+      with self.subTest(mirror_present=present):
+        if not present:
+          self.mirror_root.rename(self.home / "mirror-away")
+        cc = self.ls("cc", "--strict")
+        self.assertEqual(cc.returncode, 0, cc.stderr)
+        self.assertEqual(cc.stdout.splitlines(), [str(self.cc)])
+        self.assertEqual(cc.stderr, "")
+
+    codex = self.ls("codex", "--strict")
+    self.assertEqual(codex.returncode, 3, codex.stderr)
+    self.assertEqual(codex.stdout, "")
+    self.assertIn(str(self.mirror_root), codex.stderr)
+
+  def test_search_labels_a_mirror_only_hit_as_codex(self):
+    search = run_ccsi(self.home, "search", "nestedmirrorneedle", extra_env=self.env)
+    self.assertIn(f"--- [codex] {self.rollout}  ", search.stdout)
+    self.assertIn(">>>nestedmirrorneedle<<<", search.stdout)
 
 
 if __name__ == "__main__":

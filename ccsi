@@ -208,7 +208,9 @@ def same_source_root(indexed_root, root):
 
 
 def vendor_of(path):
-  roots = (*ROOTS, *ROOT_ALIASES)
+  # Match the index walk: a CC source does not own its top-level codex mirror.
+  roots = tuple((vendor, root) for vendor, root in (*ROOTS, *ROOT_ALIASES)
+                if vendor != "cc" or not path.startswith(os.sep + "codex" + os.sep, len(root)))
   for vendor, root in roots:
     if path.startswith(root + os.sep):
       return vendor, root
