@@ -72,14 +72,16 @@ def extra_roots_path():
 def read_extra_roots():
   # One `<vendor> <absolute path>` per line, e.g. transcripts moved to removable storage.
   # A root that is absent at index time keeps its entries, so an unplugged disk loses nothing.
+  config = extra_roots_path()
   try:
-    with open(extra_roots_path(), encoding="utf-8") as f:
+    try:
+      f = open(config, encoding="utf-8")
+    except FileNotFoundError:
+      return []
+    with f:
       lines = f.read().splitlines()
-  except FileNotFoundError:
-    return []
-  except OSError as exc:
-    print(f"ccsi: cannot read extra-roots: {exc}", file=sys.stderr)
-    return []
+  except (OSError, UnicodeError) as exc:
+    sys.exit(f"ccsi: cannot read extra-roots ({config}): {exc}")
   roots = []
   for n, raw in enumerate(lines, 1):
     line = raw.strip()
@@ -122,9 +124,16 @@ def build_roots(*, aliases=None):
   return tuple(roots)
 
 
-ROOT_ALIASES = {}
-ROOTS = build_roots(aliases=ROOT_ALIASES)
-ROOT = ROOTS[0][1]
+def init_roots():
+  global ROOT_ALIASES, ROOTS, ROOT
+  aliases = {}
+  roots = build_roots(aliases=aliases)
+  ROOT_ALIASES, ROOTS, ROOT = aliases, roots, roots[0][1]
+
+
+if __name__ != "__main__":
+  init_roots()
+
 DB_DIR = default_db_dir()
 DB_PATH = Path(DB_DIR) / "index.sqlite"
 SCHEMA_VERSION = 3
@@ -207,7 +216,7 @@ def same_source_root(indexed_root, root):
     return False
 
 
-def vendor_of(path):
+def source_for(path):
   # Match the index walk: a CC source does not own its top-level codex mirror.
   roots = tuple((vendor, root) for vendor, root in (*ROOTS, *ROOT_ALIASES)
                 if vendor != "cc" or not path.startswith(os.sep + "codex" + os.sep, len(root)))
@@ -219,7 +228,11 @@ def vendor_of(path):
     stored = path[:len(prefix)]
     if stored.translate(SQLITE_LIKE_FOLD) == prefix.translate(SQLITE_LIKE_FOLD) and same_source_root(stored, prefix):
       return vendor, stored[:-1]
-  return "cc", ROOT
+  return None
+
+
+def vendor_of(path):
+  return source_for(path) or ("cc", ROOT)
 
 
 def iter_files(vendors, onerror=None, *, exclude_subagents=False):
@@ -1727,7 +1740,7 @@ def parse_search_query(query):
   return query, []
 
 
-def path_filters(args, path_column, *, db=None):
+def path_filters(args, path_column, *, db=None, vendor_column=None):
   sql, params = "", []
   if args.vendor:
     prefixes = tuple(dict.fromkeys(root + os.sep for vendor, root in (*ROOTS, *ROOT_ALIASES)
@@ -1741,6 +1754,14 @@ def path_filters(args, path_column, *, db=None):
                        f" AND same_source_root(substr({path_column}, 1, ?), ?))")
         params.extend((escape_like_prefix(prefix), len(prefix), prefix))
     sql += " AND (" + " OR ".join(clauses) + ")"
+    if vendor_column is None and db is not None:
+      # Legacy indexes have no vendor column; resolve the source without the display fallback.
+      db.create_function("source_vendor", 1, lambda path: (source_for(path) or (None,))[0])
+      vendor_column = f"source_vendor({path_column})"
+    if vendor_column is not None:
+      placeholders = ",".join("?" * len(args.vendor))
+      sql += f" AND {vendor_column} IN ({placeholders})"
+      params.extend(args.vendor)
   for ex in args.exclude_session:
     if ex:
       sql += f" AND {path_column} NOT LIKE ? ESCAPE '!'"
@@ -2205,7 +2226,7 @@ def snippet_for(temp, query, text):
 
 
 def query_contentless_hits(db, args, fts_query):
-  filters, params = path_filters(args, "paths.path", db=db)
+  filters, params = path_filters(args, "paths.path", db=db, vendor_column="paths.vendor")
   if args.vendor:
     pmap = {
       pid: (path, vendor, mtime, size, ino)
@@ -2539,7 +2560,7 @@ def search_short_scan_legacy(db, args, short_tokens, version):
 def search_short_scan_contentless(db, extractor, args, short_tokens):
   if args.k == 0:
     return 0
-  filters, params = path_filters(args, "paths.path", db=db)
+  filters, params = path_filters(args, "paths.path", db=db, vendor_column="paths.vendor")
   sql = (
     "SELECT paths.path, paths.vendor, files.size, files.ino "
     "FROM paths JOIN files USING (path_id) WHERE 1=1" + filters
@@ -3337,6 +3358,8 @@ def main():
   p_query.add_argument("--format", choices=("jsonl", "json", "tsv"), default="jsonl", help="output format (default jsonl)")
   p_query.set_defaults(fn=cmd_query)
   args = ap.parse_args()
+  if __name__ == "__main__" and args.fn in (cmd_index, cmd_ls, cmd_search, cmd_events):
+    init_roots()
   args.fn(args)
 
 

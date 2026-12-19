@@ -2322,6 +2322,56 @@ class ListTranscriptsTest(unittest.TestCase):
     self.assertEqual(list_checks + strict_failures, 2**5 * 8 * 2 * 3 * 2)
     print(f"\nR1: {list_checks} listing cases, R2: {strict_failures} strict failures", flush=True)
 
+  def test_unreadable_extra_roots_rejects_source_commands_before_indexing(self):
+    main = self.transcript(0, "main")
+    saved = self.transcript(4, "archive")
+    self.index()
+    self.assert_list(self.ls("--vendor", "cc", "--strict"), [main, saved])
+    database = db_path_for(self.home)
+    before = database.read_bytes()
+    added = self.transcript(0, "added")
+    config = Path(self.env["XDG_CONFIG_HOME"]) / "cc-session-index/extra-roots"
+    config.chmod(0)
+    try:
+      for command in (
+        ("ls", "--vendor", "cc"),
+        ("ls", "--vendor", "cc", "--strict"),
+        ("ls", "--vendor", "cc", "--refresh"),
+        ("ls", "--vendor", "cc", "--refresh", "--strict"),
+        ("index",),
+        ("search", "list fixture"),
+        ("events",),
+      ):
+        with self.subTest(command=command):
+          result = run_ccsi(self.home, *command, check=False, extra_env={**self.env, "LC_ALL": "C"})
+          self.assert_general_failure(result, "cannot read extra-roots")
+          self.assertIn(str(config), result.stderr)
+          self.assertIn("Permission denied", result.stderr)
+          self.assertEqual(database.read_bytes(), before)
+      fresh_index = self.home / "fresh-index"
+      self.assert_general_failure(self.ls("--refresh", extra_env={"CCSI_DB_DIR": str(fresh_index)}),
+                                  "cannot read extra-roots")
+      self.assertFalse(fresh_index.exists())
+      query = run_ccsi(self.home, "query", "SELECT path FROM paths", extra_env=self.env)
+      self.assertCountEqual([json.loads(line)["path"] for line in query.stdout.splitlines()],
+                            [str(main), str(saved)])
+      schema = run_ccsi(self.home, "schema", "--json", extra_env=self.env)
+      self.assertEqual(json.loads(schema.stdout)["schema_version"], 3)
+    finally:
+      config.chmod(0o600)
+
+    config.unlink()
+    config.mkdir()
+    result = self.ls("--vendor", "cc", "--refresh", "--strict")
+    with self.subTest(config_is_directory=True):
+      self.assert_general_failure(result, "cannot read extra-roots")
+      self.assertIn(str(config), result.stderr)
+      self.assertEqual(database.read_bytes(), before)
+    config.rmdir()
+    self.assert_list(self.ls("--vendor", "cc", "--strict"), [main])
+    self.assert_list(self.ls("--vendor", "cc", "--refresh", "--strict"), [main, added])
+    self.assertNotEqual(database.read_bytes(), before)
+
   def test_ls_uses_index_snapshot_and_currently_configured_roots(self):
     old = self.transcript(4, "removed-from-config")
     retained = self.transcript(0, "removed-from-disk")
@@ -2400,6 +2450,27 @@ class ListTranscriptsTest(unittest.TestCase):
     self.assert_list(self.ls("--refresh", "--vendor", "cc"), [main, new_cc])
     self.assert_list(self.ls(), [main, new_cc, codex])
     self.assert_list(self.ls("--refresh"), [main, new_cc, codex, new_codex])
+
+  def test_strict_checks_selected_sources_after_successful_refresh(self):
+    main = self.transcript(0, "main")
+    archived = self.transcript(4, "archived")
+    self.index()
+    archive = self.sources[4][1]
+    away = archive.rename(archive.with_name("projects-away"))
+    added = self.transcript(0, "added")
+    self.assert_list(self.ls("--vendor", "cc"), [main])
+
+    result = self.ls("--refresh", "--strict", "--vendor", "cc")
+    self.assertEqual(result.returncode, 3, result.stderr)
+    self.assertEqual(result.stdout, "")
+    self.assertEqual(result.stderr, f"ccsi: source unavailable: {archive}\n")
+    self.assert_list(self.ls("--vendor", "cc"), [main, added])
+
+    away.rename(archive)
+    latest = self.transcript(0, "latest")
+    result = self.ls("--refresh", "--strict", "--vendor", "cc")
+    self.assert_list(result, [main, archived, added, latest])
+    self.assertEqual(result.stderr, "")
 
   def test_refresh_executes_listing_sql_with_index_lock_held(self):
     main = self.transcript(0, "main")
@@ -2548,9 +2619,11 @@ class NestedCodexExtraRootTest(unittest.TestCase):
     self.mirror = self.mirror_root / self.rollout
     self.original = codex_home / "sessions" / self.rollout
     self.original_only = self.original.with_name("rollout-original-only.jsonl")
-    write_codex_rollout(self.mirror, user_text="nestedmirrorneedle")
+    write_codex_rollout(self.mirror, user_text="nestedmirrorneedle 鏡像")
     write_codex_rollout(self.original)
     write_codex_rollout(self.original_only, "01a0bbbb-0000-7000-8000-000000000002")
+    most_recent = self.original_only.stat().st_mtime + 1
+    os.utime(self.mirror, (most_recent, most_recent))
     (codex_home / "archived_sessions").mkdir()
     config = config_home / "cc-session-index/extra-roots"
     config.parent.mkdir(parents=True)
@@ -2591,6 +2664,26 @@ class NestedCodexExtraRootTest(unittest.TestCase):
     search = run_ccsi(self.home, "search", "nestedmirrorneedle", extra_env=self.env)
     self.assertIn(f"--- [codex] {self.rollout}  ", search.stdout)
     self.assertIn(">>>nestedmirrorneedle<<<", search.stdout)
+
+  def test_search_scopes_mirror_hits_to_codex(self):
+    self.assert_search_mirror_scope(self.env, self.rollout)
+
+  def test_legacy_search_scopes_mirror_hits_to_codex(self):
+    legacy_rollout = Path("sessions") / self.rollout
+    write_codex_rollout(self.mirror_root / legacy_rollout, user_text="nestedmirrorneedle 鏡像")
+    env = {**self.env, "CCSI_DB_DIR": str(self.home / "legacy-index")}
+    run_ccsi(self.home, "index", script=LEGACY_SCRIPT,
+             extra_env={**env, "CODEX_HOME": str(self.mirror_root)})
+    self.assert_search_mirror_scope(env, legacy_rollout)
+
+  def assert_search_mirror_scope(self, env, rollout):
+    for query, flags in (("nestedmirrorneedle", ()), ("鏡像", ("--short-scan", "--scan-limit", "1"))):
+      with self.subTest(query=query):
+        codex = run_ccsi(self.home, "search", query, "--vendor", "codex", *flags, extra_env=env)
+        self.assertIn(f"--- [codex] {rollout}  ", codex.stdout)
+        self.assertIn(f">>>{query}<<<", codex.stdout)
+        cc = run_ccsi(self.home, "search", query, "--vendor", "cc", *flags, extra_env=env)
+        self.assertEqual(cc.stdout, "(no hits)\n")
 
 
 if __name__ == "__main__":
