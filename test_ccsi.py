@@ -12,6 +12,7 @@ import unittest
 from contextlib import closing, redirect_stdout
 from importlib.machinery import SourceFileLoader
 import importlib.util
+from itertools import combinations, product
 from pathlib import Path
 from unittest import mock
 
@@ -2206,6 +2207,325 @@ class SchemaAndQueryTest(unittest.TestCase):
       self.assertNotEqual(r_to.returncode, 0)
       self.assertIn("timed out", r_to.stderr)
       self.assertLess(elapsed, 5.0)
+
+
+class ListTranscriptsTest(unittest.TestCase):
+  def setUp(self):
+    temp = tempfile.TemporaryDirectory()
+    self.addCleanup(temp.cleanup)
+    self.home = Path(temp.name)
+    self.env = {
+      "CLAUDE_CONFIG_DIR": str(self.home / "claude"),
+      "CODEX_HOME": str(self.home / "codex"),
+      "PI_CODING_AGENT_DIR": str(self.home / "pi"),
+      "XDG_CONFIG_HOME": str(self.home / "config"),
+      "CCSI_LOCK_TIMEOUT": "0.1",
+      "TZ": "UTC-8",
+    }
+    self.sources = (
+      ("cc", self.home / "claude/projects"),
+      ("codex", self.home / "codex/sessions"),
+      ("codex", self.home / "codex/archived_sessions"),
+      ("pi", self.home / "pi/sessions"),
+      ("cc", self.home / "archive_%/projects"),
+    )
+    self.configure_archive(self.sources[-1][1])
+
+  def configure_archive(self, root):
+    config = self.home / "config/cc-session-index/extra-roots"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f"cc {root}\n")
+
+  def transcript(self, source, name, mtime=None):
+    vendor, root = self.sources[source]
+    path = root / f"{name}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if vendor == "codex":
+      write_codex_rollout(path)
+    else:
+      message = {"role": "user", "content": "list fixture"}
+      path.write_text(json.dumps({"type": "user" if vendor == "cc" else "message",
+                                  "message": message}) + "\n")
+    if mtime is not None:
+      os.utime(path, (mtime, mtime))
+    return path
+
+  def index(self, *args, script=SCRIPT):
+    return run_ccsi(self.home, "index", *args, extra_env=self.env, script=script)
+
+  def ls(self, *args, extra_env=None):
+    return run_ccsi(self.home, "ls", *args, check=False,
+                    extra_env={**self.env, **(extra_env or {})})
+
+  def assert_list(self, result, paths, msg=None):
+    self.assertEqual(result.returncode, 0, msg or result.stderr)
+    self.assertEqual(result.stdout, "".join(f"{path}\n" for path in sorted(paths, key=str)), msg)
+
+  def assert_general_failure(self, result, error):
+    self.assertNotIn(result.returncode, (0, 3), result.stderr)
+    self.assertEqual(result.stdout, "")
+    self.assertIn(error, result.stderr)
+
+  def test_source_availability_vendor_subagents_and_since_matrix(self):
+    # 2026-01-02T00:00:00Z, with indexed files on either side of the boundary.
+    boundary = 1767312000
+    fixtures = []
+    for i in range(len(self.sources)):
+      for subagent, delta in product((False, True), (-1, 0, 1)):
+        folder = "subagents" if subagent else "subagents-other"
+        path = self.transcript(i, f"probe/{folder}/at-{delta}", boundary + delta)
+        fixtures.append((i, subagent, delta, path))
+    self.transcript(0, "codex/mirror", boundary)
+    self.index()
+    self.transcript(0, "unindexed", boundary)
+    all_vendors = ("cc", "codex", "pi")
+    filters = [()] + [vendors for n in range(1, 4) for vendors in combinations(all_vendors, n)]
+    cutoffs = ((None, -1), ("2026-01-02T00:00:00Z", 0), ("2026-01-02T08:00:01+08:00", 1))
+    list_checks = strict_failures = 0
+    for present in product((False, True), repeat=len(self.sources)):
+      moved = []
+      try:
+        for i, (_, root) in enumerate(self.sources):
+          if not present[i]:
+            moved.append((root.rename(root.with_name(f"{root.name}-away")), root))
+        for requested, include, (since, lower), strict in product(
+          filters, (True, False), cutoffs, (False, True),
+        ):
+          selected = [i for i, (vendor, _) in enumerate(self.sources) if vendor in (requested or all_vendors)]
+          missing = [self.sources[i][1] for i in selected if not present[i]]
+          args = [part for vendor in requested for part in ("--vendor", vendor)]
+          args.extend(("--subagents", "include" if include else "exclude"))
+          if since:
+            args.extend(("--since", since))
+          if strict:
+            args.append("--strict")
+          result = self.ls(*args)
+          case = f"{present=}, {args=}: {result.stderr}"
+          if strict and missing:
+            self.assertEqual(result.returncode, 3, case)
+            self.assertEqual(result.stdout, "", case)
+            for root in missing:
+              self.assertIn(str(root), result.stderr, case)
+            strict_failures += 1
+          else:
+            expected = [path for i, child, delta, path in fixtures
+                        if i in selected and present[i] and (include or not child) and delta >= lower]
+            self.assert_list(result, expected, case)
+            list_checks += 1
+          for i, (_, root) in enumerate(self.sources):
+            if present[i] or i not in selected:
+              self.assertNotIn(str(root), result.stderr, case)
+      finally:
+        for away, root in moved:
+          away.rename(root)
+    self.assertGreater(list_checks, 0)
+    self.assertEqual(list_checks + strict_failures, 2**5 * 8 * 2 * 3 * 2)
+    print(f"\nR1: {list_checks} listing cases, R2: {strict_failures} strict failures", flush=True)
+
+  def test_ls_uses_index_snapshot_and_currently_configured_roots(self):
+    old = self.transcript(4, "removed-from-config")
+    retained = self.transcript(0, "removed-from-disk")
+    self.index()
+    self.assert_list(self.ls("--vendor", "cc"), [old, retained])
+    self.configure_archive(old.parents[1] / "other")
+    retained.unlink()
+    self.assert_list(self.ls("--vendor", "cc"), [retained])
+
+  def test_subagents_defaults_to_include_and_matches_whole_segment(self):
+    main = self.transcript(0, "probe/subagents-other/main")
+    child = self.transcript(0, "probe/main/subagents/child")
+    self.index()
+    for flags, expected in (((), [main, child]), (("--subagents", "exclude"), [main])):
+      self.assert_list(self.ls(*flags), expected)
+
+  def test_since_includes_local_midnight_and_uses_indexed_mtime(self):
+    # With TZ=UTC-8, local Jan 2 midnight is Jan 1 16:00 UTC.
+    midnight = 1767283200
+    older = self.transcript(0, "before", midnight - 1)
+    equal = self.transcript(0, "equal", midnight)
+    newer = self.transcript(0, "after", midnight + 1)
+    self.index()
+    os.utime(older, (midnight + 1, midnight + 1))
+    for since in ("2026-01-02", "2026-01-02T00:00:00+08:00", "2026-01-01T16:00:00Z"):
+      self.assert_list(self.ls("--since", since), [equal, newer], f"since={since}")
+
+  def test_strict_checks_never_indexed_selected_roots_only(self):
+    main = self.transcript(0, "main")
+    empty_archive = self.sources[4][1]
+    empty_archive.mkdir(parents=True)
+    self.index()
+    for strict in ((), ("--strict",)):
+      result = self.ls("--vendor", "cc", *strict)
+      self.assert_list(result, [main])
+      self.assertEqual(result.stderr, "")
+    wrong_archive = empty_archive.with_name("typo projects")
+    self.configure_archive(wrong_archive)
+    result = self.ls("--vendor", "cc", "--strict")
+    self.assertEqual(result.returncode, 3, result.stderr)
+    self.assertEqual(result.stdout, "")
+    self.assertIn(str(wrong_archive), result.stderr)
+    self.assertNotIn(str(self.sources[1][1]), result.stderr)
+    result = self.ls("--vendor", "codex", "--strict")
+    self.assertEqual(result.returncode, 3, result.stderr)
+    self.assertEqual(result.stdout, "")
+    for _, root in self.sources[1:3]:
+      self.assertIn(str(root), result.stderr)
+    self.assertNotIn(str(wrong_archive), result.stderr)
+
+  def test_nonstrict_warns_with_counts_for_missing_indexed_sources(self):
+    main = self.transcript(0, "main", 1767312000)
+    self.transcript(1, "codex-old", 1767311999)
+    self.transcript(4, "archive-old", 1767311999)
+    self.transcript(4, "archive-new", 1767312000)
+    self.index()
+    for i in (1, 4):
+      root = self.sources[i][1]
+      root.rename(root.with_name(f"{root.name}-away"))
+    for refresh in ((), ("--refresh",)):
+      result = self.ls("--since", "2026-01-02T00:00:00Z", *refresh)
+      self.assert_list(result, [main])
+      for i, count in ((1, 1), (4, 2)):
+        self.assertIn(f"{count} indexed files under {self.sources[i][1]} are unavailable", result.stderr)
+      for i in (2, 3):
+        self.assertNotIn(str(self.sources[i][1]), result.stderr)
+    self.assertEqual(self.ls("--vendor", "pi").stderr, "")
+
+  def test_refresh_adds_new_paths_for_selected_vendors_only(self):
+    main = self.transcript(0, "main")
+    codex = self.transcript(1, "codex")
+    self.index()
+    new_cc = self.transcript(4, "new-cc")
+    new_codex = self.transcript(2, "new-codex")
+    self.assert_list(self.ls(), [main, codex])
+    self.assert_list(self.ls("--refresh", "--vendor", "cc"), [main, new_cc])
+    self.assert_list(self.ls(), [main, new_cc, codex])
+    self.assert_list(self.ls("--refresh"), [main, new_cc, codex, new_codex])
+
+  def test_refresh_executes_listing_sql_with_index_lock_held(self):
+    main = self.transcript(0, "main")
+    self.index()
+    added = self.transcript(4, "added")
+    # Use the real SQLite connection and probe the OS lock during SQL execution.
+    (self.home / "sitecustomize.py").write_text('''
+import fcntl
+import os
+import sqlite3
+import sys
+
+connect = sqlite3.connect
+
+def check_lock():
+  with open(os.environ["TEST_INDEX_LOCK"], "r+") as lock:
+    try:
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      return 0
+    print("SQLite executed without the index lock", file=sys.stderr)
+    return 1
+
+def connect_with_probe(*args, **kwargs):
+  db = connect(*args, **kwargs)
+  db.set_progress_handler(check_lock, 1)
+  return db
+
+sqlite3.connect = connect_with_probe
+''')
+    env = {"PYTHONPATH": str(self.home), "TEST_INDEX_LOCK": str(db_path_for(self.home).with_name("index.lock"))}
+    self.assert_list(self.ls("--refresh", extra_env=env), [main, added])
+    self.assert_general_failure(self.ls(extra_env=env), "SQLite executed without the index lock")
+
+  def refresh_cases(self):
+    for missing in (False, True):
+      if missing:
+        self.configure_archive(self.home / "missing-archive")
+      for flags in ((), ("--strict",)):
+        yield missing, flags
+
+  def test_refresh_lock_timeout_takes_precedence_over_missing_sources(self):
+    main = self.transcript(0, "main")
+    for _, root in self.sources:
+      root.mkdir(parents=True, exist_ok=True)
+    self.index()
+    with db_path_for(self.home).with_name("index.lock").open("r+") as lock:
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      for missing, flags in self.refresh_cases():
+        with self.subTest(missing=missing, flags=flags):
+          self.assert_general_failure(self.ls("--refresh", *flags), "waiting for index lock")
+    self.assert_list(self.ls("--refresh"), [main])
+
+  def test_refresh_busy_database_takes_precedence_over_missing_sources(self):
+    main = self.transcript(0, "main")
+    for _, root in self.sources:
+      root.mkdir(parents=True, exist_ok=True)
+    self.index()
+    with closing(sqlite3.connect(db_path_for(self.home))) as db:
+      db.execute("BEGIN EXCLUSIVE")
+      for missing, flags in self.refresh_cases():
+        with self.subTest(missing=missing, flags=flags):
+          self.assert_general_failure(self.ls("--refresh", *flags), "busy")
+    self.assert_list(self.ls("--refresh"), [main])
+
+  def test_refresh_corrupt_database_takes_precedence_over_missing_sources(self):
+    main = self.transcript(0, "main")
+    for _, root in self.sources:
+      root.mkdir(parents=True, exist_ok=True)
+    self.index()
+    database = db_path_for(self.home)
+    valid_bytes = database.read_bytes()
+    damaged = b"not a sqlite database"
+    for missing, flags in self.refresh_cases():
+      with self.subTest(missing=missing, flags=flags):
+        database.write_bytes(damaged)
+        self.assert_general_failure(self.ls("--refresh", *flags), "corrupt")
+        self.assertEqual(database.read_bytes(), damaged)
+    database.write_bytes(valid_bytes)
+    self.assert_list(self.ls("--refresh"), [main])
+
+  def test_refresh_rejects_truncated_database(self):
+    self.transcript(0, "main")
+    self.index()
+    database = db_path_for(self.home)
+    database.write_bytes(b"")
+    self.assert_general_failure(self.ls("--refresh"), "corrupt")
+    self.assertEqual(database.read_bytes(), b"")
+
+  def test_refresh_counts_unreadable_files_without_failing(self):
+    main = self.transcript(0, "main")
+    self.index()
+    unreadable = self.transcript(0, "unreadable")
+    added = self.transcript(0, "added")
+    unreadable.chmod(0)
+    try:
+      result = self.ls("--refresh", "--vendor", "cc")
+      self.assert_list(result, [main, added])
+      self.assertIn(str(unreadable), result.stderr)
+      self.assertIn("failed=1", result.stderr)
+    finally:
+      unreadable.chmod(0o600)
+    self.assert_list(self.ls("--refresh", "--vendor", "cc"), [main, added, unreadable])
+
+  def test_missing_and_legacy_index_require_refresh(self):
+    main = self.transcript(0, "main")
+    database = db_path_for(self.home)
+    for legacy in (False, True):
+      with self.subTest(legacy=legacy):
+        if legacy:
+          database.unlink(missing_ok=True)
+          self.index(script=LEGACY_SCRIPT)
+        self.assert_general_failure(self.ls(), "index database")
+        self.assertEqual(database.exists(), legacy)
+        self.assert_list(self.ls("--refresh"), [main])
+        self.assert_list(self.ls(), [main])
+
+  def test_invalid_since_is_usage_error(self):
+    self.transcript(0, "main")
+    self.index()
+    for since in ("not-a-date", "2026-02-30", "2026-01-02T00:00:00", "2026-01-02T00:00:00+99:00"):
+      with self.subTest(since=since):
+        result = self.ls("--since", since)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("argument --since:", result.stderr)
 
 
 if __name__ == "__main__":

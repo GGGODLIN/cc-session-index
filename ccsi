@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager
+from datetime import date, datetime, time as datetime_time
 from pathlib import Path
 
 def default_db_dir():
@@ -1567,52 +1568,53 @@ def rebuild_index(vendors, indexed_paths):
     remove_sqlite_sidecars(staging)
 
 
-def cmd_index(args):
-  t0 = time.time()
-  lock_timeout = parse_lock_timeout(getattr(args, "lock_timeout", None))
+def index_lock(raw_timeout=None):
+  lock_timeout = parse_lock_timeout(raw_timeout)
   os.makedirs(DB_DIR, mode=0o700, exist_ok=True)
   set_private_mode(DB_DIR, 0o700)
-  lock_path = os.path.join(DB_DIR, "index.lock")
+  return acquire_index_lock(os.path.join(DB_DIR, "index.lock"), lock_timeout)
+
+
+def index_locked(vendors, *, allow_upgrade, recover_corruption):
+  indexed_paths = frozenset()
+  if DB_PATH.is_file():
+    set_private_mode(DB_PATH, 0o600)
+    try:
+      with closing(sqlite3.connect(DB_PATH)) as db:
+        version = schema_version(db)
+        if version > SCHEMA_VERSION:
+          sys.exit("ccsi: the index was built by a newer ccsi version")
+        if version == SCHEMA_VERSION:
+          if not has_v3_tables(db):
+            raise sqlite3.DatabaseError("incomplete v3 schema")
+          if indexed_extractor_version(db) == EXTRACTOR_VERSION:
+            return update_index(db, vendors)
+        if not allow_upgrade:
+          sys.exit("ccsi: rebuilding the index requires all sources. Run ccsi index without --vendor.")
+        indexed_paths = previously_indexed_paths(db, version)
+    except sqlite3.DatabaseError as exc:
+      if is_corruption_error(exc):
+        if not recover_corruption:
+          sys.exit(f"ccsi: index database is corrupted ({exc}); run ccsi index without --vendor to rebuild")
+        print(f"ccsi: rebuilding corrupted index: {exc}", file=sys.stderr)
+      elif isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+        sys.exit(f"ccsi: index database is busy: {exc}")
+      else:
+        raise
+  return rebuild_index(vendors, indexed_paths)
+
+
+def index_summary(counts, t0):
+  scanned, updated, failed, total = counts
+  return f"scanned={scanned} updated={updated} failed={failed} rows={total} took={time.time()-t0:.1f}s"
+
+
+def cmd_index(args):
+  t0 = time.time()
   vendors = set(args.vendor or VENDORS)
-  with acquire_index_lock(lock_path, lock_timeout):
-    existing = DB_PATH.is_file()
-    counts = None
-    indexed_paths = frozenset()
-    if existing:
-      set_private_mode(DB_PATH, 0o600)
-      try:
-        with closing(sqlite3.connect(DB_PATH)) as db:
-          version = schema_version(db)
-          if version > SCHEMA_VERSION:
-            sys.exit("ccsi: the index was built by a newer ccsi version")
-          if version == SCHEMA_VERSION:
-            if not has_v3_tables(db):
-              raise sqlite3.DatabaseError("incomplete v3 schema")
-            if indexed_extractor_version(db) == EXTRACTOR_VERSION:
-              counts = update_index(db, vendors)
-            elif args.vendor:
-              sys.exit("ccsi: rebuilding the index requires all sources. Run ccsi index without --vendor.")
-            else:
-              indexed_paths = previously_indexed_paths(db, version)
-          elif args.vendor:
-            sys.exit("ccsi: rebuilding the index requires all sources. Run ccsi index without --vendor.")
-          else:
-            indexed_paths = previously_indexed_paths(db, version)
-      except sqlite3.DatabaseError as exc:
-        if is_corruption_error(exc):
-          if args.vendor:
-            sys.exit(f"ccsi: index database is corrupted ({exc}); run ccsi index without --vendor to rebuild")
-          print(f"ccsi: rebuilding corrupted index: {exc}", file=sys.stderr)
-          counts = None
-          indexed_paths = frozenset()
-        elif isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
-          sys.exit(f"ccsi: index database is busy: {exc}")
-        else:
-          raise
-    if counts is None:
-      counts = rebuild_index(vendors, indexed_paths)
-    scanned, updated, failed, total = counts
-    print(f"scanned={scanned} updated={updated} failed={failed} rows={total} took={time.time()-t0:.1f}s")
+  with index_lock(getattr(args, "lock_timeout", None)):
+    counts = index_locked(vendors, allow_upgrade=not args.vendor, recover_corruption=not args.vendor)
+    print(index_summary(counts, t0))
 
 
 FTS_SYNTAX_RE = re.compile(r'["*()^:]|\b(?:AND|OR|NOT|NEAR(?:/\d+)?)\b')
@@ -2670,6 +2672,104 @@ def cmd_search(args):
     print(note, file=sys.stderr)
 
 
+def parse_ls_since(value):
+  try:
+    if re.fullmatch(r"[0-9W-]+", value):
+      return datetime.combine(date.fromisoformat(value), datetime_time.min).timestamp()
+    if re.fullmatch(r"[0-9W-]+[T ][0-9].*", value):
+      parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+      if parsed.tzinfo is not None:
+        return parsed.timestamp()
+  except (ValueError, OverflowError, OSError):
+    pass
+  raise argparse.ArgumentTypeError("expected an ISO date or a datetime with a timezone")
+
+
+def read_ls_index(args, vendors):
+  if not DB_PATH.is_file():
+    sys.exit(f"ccsi: index database not found at {DB_PATH}; run ccsi index first")
+
+  sources = {vendor: [] for vendor in vendors}
+  missing = {}
+  for vendor, root in ROOTS:
+    if vendor not in vendors:
+      continue
+    available = os.path.isdir(root)
+    if not available:
+      missing[(vendor, root)] = 0
+    spellings = [root, *(alias for (owner, alias), target in ROOT_ALIASES.items()
+                         if owner == vendor and target == root)]
+    prefixes = tuple(path.rstrip(os.sep) + os.sep for path in spellings)
+    sources[vendor].append((root, available, prefixes))
+
+  checked_prefixes = {}
+
+  def under_source(path, vendor, prefixes, available):
+    for prefix in prefixes:
+      if vendor == "cc" and path.startswith("codex" + os.sep, len(prefix)):
+        continue
+      if path.startswith(prefix):
+        return True
+      stored = path[:len(prefix)]
+      if available and stored.translate(SQLITE_LIKE_FOLD) == prefix.translate(SQLITE_LIKE_FOLD):
+        key = (stored, prefix)
+        if key not in checked_prefixes:
+          checked_prefixes[key] = same_source_root(stored, prefix)
+        if checked_prefixes[key]:
+          return True
+    return False
+
+  paths = set()
+  placeholders = ",".join("?" * len(vendors))
+  with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    rows = db.execute(
+      "SELECT path, vendor, mtime FROM paths JOIN files USING (path_id) "
+      f"WHERE vendor IN ({placeholders})", tuple(vendors),
+    )
+    for path, vendor, mtime in rows:
+      can_list = False
+      for root, available, prefixes in sources[vendor]:
+        if under_source(path, vendor, prefixes, available):
+          if available:
+            can_list = True
+          else:
+            missing[(vendor, root)] += 1
+      if can_list and (args.since is None or mtime >= args.since):
+        path = os.path.join(os.getcwd(), path) if not os.path.isabs(path) else path
+        if args.subagents == "include" or f"{os.sep}subagents{os.sep}" not in path:
+          paths.add(path)
+
+  if args.strict and missing:
+    for _, root in missing:
+      print(f"ccsi: source unavailable: {root}", file=sys.stderr)
+    sys.exit(3)
+  for (_, root), count in missing.items():
+    if count:
+      print(f"ccsi: {count} indexed files under {root} are unavailable (folder missing)", file=sys.stderr)
+  return sorted(paths)
+
+
+def cmd_ls(args):
+  vendors = set(args.vendor or VENDORS)
+  try:
+    if args.refresh:
+      t0 = time.time()
+      with index_lock():
+        # A zero-byte live index was truncated. New databases are installed after initialization.
+        if DB_PATH.is_file() and DB_PATH.stat().st_size == 0:
+          sys.exit("ccsi: index database is corrupted (empty file)")
+        counts = index_locked(vendors, allow_upgrade=vendors == set(VENDORS), recover_corruption=False)
+        if counts[2]:
+          print(index_summary(counts, t0), file=sys.stderr)
+        paths = read_ls_index(args, vendors)
+    else:
+      paths = read_ls_index(args, vendors)
+  except (sqlite3.DatabaseError, OSError) as exc:
+    sys.exit(f"ccsi: could not read or update the index database ({exc})")
+  for path in paths:
+    print(path)
+
+
 _EVENTS_PARALLEL_MIN_FILES = 8
 _EVENTS_PARALLEL_MIN_BYTES = 4 * 1024 * 1024
 _EVENTS_WRITE_BUF_BYTES = 65536
@@ -3199,6 +3299,13 @@ def main():
   p_index.add_argument("--vendor", action="append", choices=VENDORS, help="restrict to one vendor (default all)")
   p_index.add_argument("--lock-timeout", type=float, default=None, help="seconds to wait for index lock before exiting (default 60 or CCSI_LOCK_TIMEOUT)")
   p_index.set_defaults(fn=cmd_index)
+  p_ls = sub.add_parser("ls", help="list indexed transcript paths")
+  p_ls.add_argument("--vendor", action="append", choices=VENDORS, help="select a vendor (repeatable, default all)")
+  p_ls.add_argument("--since", type=parse_ls_since, help="minimum file modification time (ISO date or timezone-aware datetime)")
+  p_ls.add_argument("--subagents", choices=("include", "exclude"), default="include", help="include subagent transcripts by default")
+  p_ls.add_argument("--refresh", action="store_true", help="incrementally index the selected vendors before listing")
+  p_ls.add_argument("--strict", action="store_true", help="exit 3 if any selected source folder is unavailable")
+  p_ls.set_defaults(fn=cmd_ls)
   p_search = sub.add_parser("search", help="full-text search indexed messages")
   p_search.add_argument("query", nargs="+")
   p_search.add_argument("-k", type=int, default=10)
