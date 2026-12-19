@@ -59,6 +59,40 @@ def _resolve_root_link(path):
   return path, first_hop
 
 
+VENDORS = ("cc", "codex", "pi")
+
+
+def extra_roots_path():
+  xdg = os.environ.get("XDG_CONFIG_HOME", "")
+  config_home = xdg if os.path.isabs(xdg) else os.path.expanduser("~/.config")
+  return os.path.join(config_home, "cc-session-index", "extra-roots")
+
+
+def read_extra_roots():
+  # One `<vendor> <absolute path>` per line, e.g. transcripts moved to removable storage.
+  # A root that is absent at index time keeps its entries, so an unplugged disk loses nothing.
+  try:
+    with open(extra_roots_path(), encoding="utf-8") as f:
+      lines = f.read().splitlines()
+  except FileNotFoundError:
+    return []
+  except OSError as exc:
+    print(f"ccsi: cannot read extra-roots: {exc}", file=sys.stderr)
+    return []
+  roots = []
+  for n, raw in enumerate(lines, 1):
+    line = raw.strip()
+    if not line or line.startswith("#"):
+      continue
+    vendor, _, path = line.partition(" ")
+    path = os.path.expanduser(path.strip())
+    if vendor not in VENDORS or not os.path.isabs(path):
+      print(f"ccsi: ignoring extra-roots line {n}: {line!r}", file=sys.stderr)
+      continue
+    roots.append((vendor, os.path.normpath(path)))
+  return roots
+
+
 def build_roots(*, aliases=None):
   cc_cfg = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
   codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
@@ -71,6 +105,7 @@ def build_roots(*, aliases=None):
     ("codex", os.path.join(codex_home, "sessions")),
     ("codex", os.path.join(codex_home, "archived_sessions")),
     ("pi", os.path.join(pi_dir, "sessions")),
+    *read_extra_roots(),
   ):
     root, first_hop = _resolve_root_link(path)
     roots[vendor, root] = None
@@ -89,7 +124,6 @@ def build_roots(*, aliases=None):
 ROOT_ALIASES = {}
 ROOTS = build_roots(aliases=ROOT_ALIASES)
 ROOT = ROOTS[0][1]
-VENDORS = ("cc", "codex", "pi")
 DB_DIR = default_db_dir()
 DB_PATH = Path(DB_DIR) / "index.sqlite"
 SCHEMA_VERSION = 3
@@ -2548,6 +2582,25 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
   return found
 
 
+def unavailable_root_notes(db, vendors):
+  # Hits are re-read from the source file, so an absent root (unplugged disk) keeps its index entries
+  # but cannot show them; say so instead of letting "(no hits)" read as "never happened".
+  notes = []
+  # v2 indexes have no paths table and are still searchable until upgraded.
+  if not db.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'paths'").fetchone():
+    return notes
+  for vendor, root in ROOTS:
+    if (vendors and vendor not in vendors) or os.path.isdir(root):
+      continue
+    prefix = root.rstrip(os.sep) + os.sep
+    n = db.execute("SELECT count(*) FROM paths WHERE path LIKE ? ESCAPE '!'",
+                   (escape_like_prefix(prefix),)).fetchone()[0]
+    if n:
+      notes.append(f"ccsi: {n} indexed files under {root} are unavailable (folder missing, e.g. disk not "
+                   "mounted); their matches cannot be shown until it is back")
+  return notes
+
+
 def search_note(found, k):
   # Search hits kept being reported as call or usage counts; point readers at the structured call stream.
   tail = 'count real tool calls with: ccsi events --kind tool_call --tool <Tool> (Skill calls carry a "skill" field)'
@@ -2605,6 +2658,7 @@ def cmd_search(args):
     with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as db:
       db.execute("BEGIN")
       found = search_index(db, args, fts_query, short_tokens)
+      missing_notes = unavailable_root_notes(db, args.vendor)
   except sqlite3.DatabaseError as exc:
     if isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
       sys.exit(f"query error: {exc}")
@@ -2612,6 +2666,8 @@ def cmd_search(args):
   if not found:
     print("(no hits)")
   print(search_note(found, args.k), file=sys.stderr)
+  for note in missing_notes:
+    print(note, file=sys.stderr)
 
 
 _EVENTS_PARALLEL_MIN_FILES = 8

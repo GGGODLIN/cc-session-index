@@ -81,6 +81,7 @@ SQL
   - macOS：`~/Library/Caches/cc-session-index/index.sqlite`
   - Linux／其他：`${XDG_CACHE_HOME:-~/.cache}/cc-session-index/index.sqlite`（僅接受絕對路徑之 `XDG_CACHE_HOME`）
   - 自訂覆寫：設定環境變數 `CCSI_DB_DIR=/path/to/dir`
+- 額外來源：在 `${XDG_CONFIG_HOME:-~/.config}/cc-session-index/extra-roots` 每行寫一個 `<vendor> <絕對路徑>`（`#` 開頭為註解），例如把舊對話搬到外接儲存後寫 `cc /Volumes/Archive/claude-projects`。檔案從預設來源搬進額外來源時，會以新路徑重新索引。額外來源在索引時不存在（例如外接碟沒插），它的紀錄會保留在索引裡；但搜尋結果要回讀原檔，所以資料夾回來之前 `search` 顯示不出這些結果，並會在 stderr 說明。
 - `ccsi index` 會持有 `<DB_DIR>/index.lock` 的 `flock` 獨占鎖。如果資料庫結構或文字抽取版本變更，請執行不帶 `--vendor` 的 `ccsi index`，從所有設定的來源重建。程式會先在同一目錄建立新索引，完成後在鎖內原子換上。重建期間仍可搜尋舊索引。
 - 定時背景增量更新（選用）：macOS `LaunchAgent`（`StartInterval=900`）與 Linux `crontab` 設定範例見英文版 [README.md](/README.md) 的 `Scheduled Background Refresh` 小節
 

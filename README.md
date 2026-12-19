@@ -83,6 +83,7 @@ After every successful search, `ccsi search` prints one note to stderr: its hits
   - macOS: `~/Library/Caches/cc-session-index/index.sqlite`
   - Linux / other: `${XDG_CACHE_HOME:-~/.cache}/cc-session-index/index.sqlite` (absolute `XDG_CACHE_HOME` only)
   - Override: set `CCSI_DB_DIR=/custom/path`
+- Extra roots: list more transcript folders in `${XDG_CONFIG_HOME:-~/.config}/cc-session-index/extra-roots`, one `<vendor> <absolute path>` per line (`#` starts a comment), for example `cc /Volumes/Archive/claude-projects` for old transcripts moved to removable storage. A file moved from a default root into an extra root is re-indexed under its new path. If an extra root is missing at index time (disk unplugged), its entries stay in the index; because hits are read back from the source files, `search` cannot show them until the folder is back and says so on stderr.
 - `ccsi index` holds an exclusive `flock` on `<DB_DIR>/index.lock`. If the schema or text extractor version changes, run `ccsi index` without `--vendor` to rebuild from all configured sources. It builds the replacement in the same directory and atomically swaps it in under the lock. Searches can still use the old index during the rebuild.
 
 ### Scheduled Background Refresh (Optional)

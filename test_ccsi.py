@@ -30,7 +30,8 @@ LEGACY_SCRIPT = SCRIPT.parent / "testdata/ccsi-v2.py"
 def ccsi_env(home, extra_env=None):
   env = os.environ.copy()
   env["HOME"] = str(home)
-  for k in ("CCSI_DB_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "XDG_CACHE_HOME"):
+  for k in ("CCSI_DB_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME"):
     env.pop(k, None)
   if extra_env:
     env.update(extra_env)
@@ -362,6 +363,82 @@ class PruneDeletedSessionsTest(unittest.TestCase):
       finally:
         relocated.rename(root)
       self.assertEqual(run_ccsi(home, "search", "restoreneedle").stdout, initial)
+
+
+def write_extra_roots(home, text):
+  cfg = home / ".config/cc-session-index/extra-roots"
+  cfg.parent.mkdir(parents=True, exist_ok=True)
+  cfg.write_text(text)
+
+
+def archived_session(root, name, text):
+  path = root / "probe" / f"{name}.jsonl"
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps({
+    "type": "user", "timestamp": "2026-10-19T00:00:00Z",
+    "message": {"role": "user", "content": text},
+  }) + "\n")
+  return path
+
+
+class ExtraRootsTest(unittest.TestCase):
+  def test_extra_roots_file_adds_a_searchable_root(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      archive = home / "archive/claude-projects"
+      path = archived_session(archive, "cold", "archivedneedle")
+      write_extra_roots(home, f"# moved off the internal disk\n\ncc {archive}\n")
+      run_ccsi(home, "index")
+      self.assertIn(path.name, run_ccsi(home, "search", "archivedneedle").stdout)
+      self.assertIn(json.dumps(str(path)), run_ccsi(home, "query", "SELECT path FROM paths").stdout)
+
+  def test_moving_a_session_into_an_extra_root_keeps_it_searchable(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      archive = home / "archive/claude-projects"
+      archive.mkdir(parents=True)
+      write_extra_roots(home, f"cc {archive}\n")
+      original = cc_session(home, "moving", "movingneedle")
+      run_ccsi(home, "index")
+      moved = archive / "probe" / original.name
+      moved.parent.mkdir(parents=True)
+      original.rename(moved)
+      run_ccsi(home, "index")
+      self.assertIn(moved.name, run_ccsi(home, "search", "movingneedle").stdout)
+      paths = run_ccsi(home, "query", "SELECT path FROM paths").stdout
+      self.assertIn(json.dumps(str(moved)), paths)
+      self.assertNotIn(json.dumps(str(original)), paths)
+
+  def test_unmounted_extra_root_keeps_entries_and_says_they_are_unavailable(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      archive = home / "archive/claude-projects"
+      path = archived_session(archive, "offline", "offlineneedle")
+      write_extra_roots(home, f"cc {archive}\n")
+      run_ccsi(home, "index")
+      initial = run_ccsi(home, "search", "offlineneedle").stdout
+      self.assertIn("offline.jsonl", initial)
+      away = archive.parent.rename(home / "archive-unmounted")
+      try:
+        run_ccsi(home, "index")
+        self.assertIn(json.dumps(str(path)), run_ccsi(home, "query", "SELECT path FROM paths").stdout)
+        offline = run_ccsi(home, "search", "offlineneedle")
+        self.assertEqual(offline.stdout, "(no hits)\n")
+        self.assertIn(f"1 indexed files under {archive} are unavailable", offline.stderr)
+      finally:
+        away.rename(archive.parent)
+      back = run_ccsi(home, "search", "offlineneedle")
+      self.assertEqual(back.stdout, initial)
+      self.assertNotIn("unavailable", back.stderr)
+
+  def test_invalid_extra_root_lines_are_ignored_with_a_warning(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      cc_session(home, "main", "mainneedle")
+      write_extra_roots(home, "nosuchvendor /tmp/x\ncc relative/path\ncc\n")
+      result = run_ccsi(home, "index")
+      self.assertIn("extra-roots", result.stderr)
+      self.assertIn("main.jsonl", run_ccsi(home, "search", "mainneedle").stdout)
 
 
 class SearchNoteTest(unittest.TestCase):
