@@ -154,6 +154,7 @@ def _cc_record_strategy():
     "shuffle_keys": st.booleans(),
     "escape_keys": st.booleans(),
     "compact": st.booleans(),
+    "queued_from": st.sampled_from([None, None, None, "human", "peer"]),
   })
 
 
@@ -177,7 +178,13 @@ def _serialize_cc_spec(spec):
     obj["isCompactSummary"] = True
   if spec["task_origin"]:
     obj["origin"] = {"kind": "task-notification"}
-  obj["message"] = msg
+  if spec["queued_from"]:
+    # A prompt typed while the agent is busy: no "message" key at all.
+    obj["type"] = "attachment"
+    obj["attachment"] = {"type": "queued_command", "commandMode": "prompt", "prompt": spec["content"],
+                         "origin": {"kind": spec["queued_from"]}}
+  else:
+    obj["message"] = msg
 
   if spec["shuffle_keys"]:
     keys = list(obj.keys())
@@ -188,6 +195,7 @@ def _serialize_cc_spec(spec):
   raw = json.dumps(obj, ensure_ascii=False, separators=seps)
   if spec["escape_keys"]:
     raw = raw.replace('"message"', '"\\u006dessage"', 1).replace('"user"', '"\\u0075ser"', 1)
+    raw = raw.replace('"queued_command"', '"queued\\u005fcommand"', 1)
   return raw
 
 

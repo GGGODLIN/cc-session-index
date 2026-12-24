@@ -16,14 +16,14 @@ On the author's machine (measured 2026-11-19), `index.sqlite` went from `17.2 GB
 
 1. `ccsi index` walks the transcript roots for Claude Code, Codex, and Pi. It stores `(mtime, size, offset, ino, rows)` per file. If a file grows with the same inode and has a saved offset, `ccsi` reads only the appended bytes. If the trailing JSON record is incomplete, the cursor stays at its start until the next run. If a Claude Code config directory's `projects` is a symlink, `ccsi` follows that link, so config directories pointing at the same transcript root share one set of entries in the same index.
 2. The FTS5 `messages` table indexes text with `tokenize='trigram'`, `content=''`, and `contentless_delete=1`. It stores no copy of the message text. `paths` stores each file path once, and `message_refs` records the file ID, the row's ordinal in that file, its timestamp, and its role.
-3. The extractor keeps conversation text and summarizes searchable tool arguments such as file paths, shell commands, search patterns, skill names and arguments, and agent prompts. It skips tool calls without searchable text, expanded skill bodies, and most `<system-reminder>` blocks. It keeps slash commands and the summary and result from task notifications.
+3. The extractor keeps conversation text and summarizes searchable tool arguments such as file paths, shell commands, search patterns, skill names and arguments, and agent prompts. It skips tool calls without searchable text, expanded skill bodies, and most `<system-reminder>` blocks. It keeps slash commands, prompts you typed while the agent was busy, and the summary and result from task notifications.
 4. `ccsi search` re-reads each candidate `.jsonl` file once and runs the same extractor used to build the index. It puts the reconstructed hit text in a temporary in-memory FTS5 table and calls SQLite's `snippet()`, producing the same excerpt as v2 for the same text and query.
 5. `ccsi events` reads the same transcripts and emits one normalized JSONL object per event so you can query all three tools with `jq`.
 6. `ccsi schema` prints the SQLite DDL and join notes, and `ccsi query` runs read-only SQL (`SELECT` / `WITH` / allowlisted read-only `PRAGMA`s) against `index.sqlite` with an authorizer guard, in-memory temp store, query timeout, and row/byte output caps.
 
 | Vendor | Default Root (override env var) | Transcript Format |
 |---|---|---|
-| `cc` | `~/.claude/projects/**/*.jsonl` (`$CLAUDE_CONFIG_DIR/projects`, excluding the mirrored `codex/` subtree) | `type=user/assistant` + `message` |
+| `cc` | `~/.claude/projects/**/*.jsonl` (`$CLAUDE_CONFIG_DIR/projects`, excluding the mirrored `codex/` subtree) | `type=user/assistant` + `message`; `type=attachment` + `queued_command` for prompts typed while the agent was busy |
 | `codex` | `~/.codex/sessions/**/*.jsonl`, `~/.codex/archived_sessions/**/*.jsonl` (`$CODEX_HOME`) | `session_meta` / `turn_context` / `response_item` + `payload` |
 | `pi` | `~/.pi/agent/sessions/**/*.jsonl` (`$PI_CODING_AGENT_DIR/sessions`) | `session` / `model_change` / `message` |
 

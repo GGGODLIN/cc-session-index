@@ -16,14 +16,14 @@ https://github.com/user-attachments/assets/4cd592d2-1cb5-4b1a-a1f0-5212c901bb6f
 
 1. `ccsi index` 掃描三個工具的對話目錄，為每個檔案記錄 `(mtime, size, offset, ino, rows)`。如果檔案在同一 inode 下長大且已有位移紀錄，就從上次的位元組 `offset` 只讀追加內容。如果最後一筆 JSON 尚未寫完，游標會留在該筆開頭，等下次重讀。如果 Claude Code 設定目錄的 `projects` 是符號連結，`ccsi` 會跟到它指向的位置，讓指向同一對話目錄的帳號在同一份索引中共用同一組紀錄。
 2. FTS5 的 `messages` 表用 `tokenize='trigram'`、`content=''` 和 `contentless_delete=1` 建立索引，不存訊息全文。每個檔案的路徑只在 `paths` 表存一次，`message_refs` 記錄每列的檔案編號、檔內序號、時間與角色。
-3. 文字抽取會保留對話文字，並摘要可搜尋的工具參數，例如檔案路徑、終端機指令、搜尋條件、Skill 名稱與參數、agent 提示詞。沒有可搜尋文字的工具呼叫、展開的 Skill 說明與多數 `<system-reminder>` 區塊會略過。斜線指令和背景任務通知的摘要與結果會保留。
+3. 文字抽取會保留對話文字，並摘要可搜尋的工具參數，例如檔案路徑、終端機指令、搜尋條件、Skill 名稱與參數、agent 提示詞。沒有可搜尋文字的工具呼叫、展開的 Skill 說明與多數 `<system-reminder>` 區塊會略過。斜線指令、你在 agent 忙碌時送出的話，以及背景任務通知的摘要與結果會保留。
 4. `ccsi search` 將每個候選 `.jsonl` 原檔讀取一次，用建索引時的同一套邏輯重算命中文字，再放入記憶體中的臨時 FTS5 表，呼叫 SQLite 的 `snippet()`。如果文字和查詢相同，產生的摘錄會與 v2 逐字一致。
 5. `ccsi events` 讀取同一批對話檔，每行輸出一個正規化 JSONL 事件，讓 `jq` 能查詢三種工具的對話紀錄。
 6. `ccsi schema` 印出索引庫的表結構與關聯說明，`ccsi query` 對 `index.sqlite` 執行唯讀 SQL（`SELECT`／`WITH`／白名單內的唯讀 `PRAGMA`），內建 SQLite authorizer 唯讀守門、記憶體暫存排序、逾時中斷與列數／位元組輸出上限。
 
 | vendor | 預設根目錄（可覆寫環境變數） | 格式 |
 |---|---|---|
-| `cc` | `~/.claude/projects/**/*.jsonl`（`$CLAUDE_CONFIG_DIR/projects`，自動排除 `codex/` 鏡像子樹） | `type=user/assistant`＋`message` |
+| `cc` | `~/.claude/projects/**/*.jsonl`（`$CLAUDE_CONFIG_DIR/projects`，自動排除 `codex/` 鏡像子樹） | `type=user/assistant`＋`message`；agent 忙碌時送出的話是 `type=attachment`＋`queued_command` |
 | `codex` | `~/.codex/sessions/**/*.jsonl`、`~/.codex/archived_sessions/**/*.jsonl`（`$CODEX_HOME`） | `session_meta`／`turn_context`／`response_item`＋`payload` |
 | `pi` | `~/.pi/agent/sessions/**/*.jsonl`（`$PI_CODING_AGENT_DIR/sessions`） | `session`／`model_change`／`message` |
 

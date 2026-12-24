@@ -137,7 +137,7 @@ if __name__ != "__main__":
 DB_DIR = default_db_dir()
 DB_PATH = Path(DB_DIR) / "index.sqlite"
 SCHEMA_VERSION = 3
-EXTRACTOR_VERSION = 2
+EXTRACTOR_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE paths (
@@ -538,6 +538,7 @@ _CC_MSG_USER_STR_FAST = (
   b'"message": {"role": "user", "content": "',
 )
 CC_STREAM_CHUNK_BYTES = 1024 * 1024
+QUEUED_COMMAND_NEEDLE = b'"queued_command"'
 
 
 def _cc_role_needles(roles):
@@ -550,7 +551,20 @@ def _cc_role_needles(roles):
   return tuple(r.encode("utf-8") + b'"' for r in roles)
 
 
-def _iter_cc_lines(path, tool_only=False, text_only=False, roles=None):
+def queued_prompt_message(obj):
+  """A prompt typed while the agent is busy is stored as an attachment, never as a user record.
+
+  Task notifications and messages from other agents share the record type; only origin tells them apart."""
+  att = obj.get("attachment")
+  if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("commandMode") != "prompt":
+    return None
+  origin = att.get("origin")
+  if not isinstance(origin, dict) or origin.get("kind") != "human":
+    return None
+  return {"role": "user", "content": att.get("prompt")}
+
+
+def _iter_cc_lines(path, tool_only=False, text_only=False, roles=None, queued_prompts=False):
   role_needles = _cc_role_needles(roles)
   if tool_only:
     primary = b'tool_use"'
@@ -617,29 +631,33 @@ def _iter_cc_lines(path, tool_only=False, text_only=False, roles=None):
       pos = 0
       idx1 = find(primary, 0)
       idx2 = find(b"\\u", 0)
+      idx3 = find(QUEUED_COMMAND_NEEDLE, 0) if queued_prompts else -1
       while pos < n:
         if idx1 != -1 and idx1 < pos:
           idx1 = find(primary, pos)
         if idx2 != -1 and idx2 < pos:
           idx2 = find(b"\\u", pos)
+        if idx3 != -1 and idx3 < pos:
+          idx3 = find(QUEUED_COMMAND_NEEDLE, pos)
+        # Next line that must be parsed whether or not it holds the primary needle.
+        forced = idx2 if idx3 == -1 or (idx2 != -1 and idx2 < idx3) else idx3
         if idx1 == -1:
-          if idx2 == -1:
+          if forced == -1:
             break
-          idx = idx2
+          idx = forced
           from_u = True
-        elif idx2 == -1 or idx1 <= idx2:
+        elif forced == -1 or idx1 <= forced:
           idx = idx1
           from_u = False
         else:
-          idx = idx2
+          idx = forced
           from_u = True
         nl = find(b"\n", idx)
         le = nl if nl != -1 else n
         ls = rfind(b"\n", pos, idx)
         ls = ls + 1 if ls != -1 else pos
         pos = le + 1 if nl != -1 else n
-        has_u = from_u or (idx2 != -1 and idx2 < le)
-        if not has_u:
+        if not (from_u or (forced != -1 and forced < le)):
           if need_msg_check:
             mpos = find(b'"message"', ls, le)
             if mpos == -1:
@@ -668,16 +686,20 @@ def _iter_cc_lines(path, tool_only=False, text_only=False, roles=None):
     os.close(fd)
 
 
-def events_cc(path, records=None, include_input=False, since="", tool_only=False, kinds=None, roles=None, *, full_task_notifications=False):
+def events_cc(path, records=None, include_input=False, since="", tool_only=False, kinds=None, roles=None, *, full_task_notifications=False, queued_prompts=True):
   session = os.path.splitext(os.path.basename(path))[0]
   text_only = kinds == {"text"}
   line_iter = records if records is not None else _iter_cc_lines(
     path, tool_only=tool_only, text_only=text_only, roles=roles,
+    queued_prompts=queued_prompts and not tool_only and (not roles or "user" in roles) and (kinds is None or "text" in kinds),
   )
   for obj in line_iter:
-    if obj.get("type") not in (None, "user", "assistant"):
+    if obj.get("type") == "attachment" and queued_prompts:
+      msg = queued_prompt_message(obj)
+    elif obj.get("type") in (None, "user", "assistant"):
+      msg = obj.get("message")
+    else:
       continue
-    msg = obj.get("message")
     if not isinstance(msg, dict):
       continue
     ts = as_text(obj.get("timestamp", ""))
@@ -833,11 +855,12 @@ PARSERS = {
 }
 
 
-def events_for(vendor, path, records=None, include_input=False, since="", tool_only=False, kinds=None, roles=None, *, legacy=False, full_task_notifications=False):
+def events_for(vendor, path, records=None, include_input=False, since="", tool_only=False, kinds=None, roles=None, *, legacy=False, full_task_notifications=False, queued_prompts=True):
   parser = PARSERS.get(vendor, events_codex)
-  if vendor == "cc" and (full_task_notifications or since or tool_only or kinds is not None or roles is not None):
+  if vendor == "cc":
     return parser(path, records=records, include_input=include_input, since=since, tool_only=tool_only,
-                  kinds=kinds, roles=roles, full_task_notifications=full_task_notifications)
+                  kinds=kinds, roles=roles, full_task_notifications=full_task_notifications,
+                  queued_prompts=queued_prompts)
   if parser is events_codex:
     return parser(path, records=records, include_input=include_input, legacy=legacy)
   return parser(path, records=records, include_input=include_input)
@@ -847,11 +870,11 @@ def replace_surrogates(text):
   return text if text.isascii() else SURROGATE_RE.sub("�", text)
 
 
-def extract_rows(path, vendor=None, records=None, *, legacy=False):
+def extract_rows(path, vendor=None, records=None, *, legacy=False, queued_prompts=True):
   vendor = vendor or vendor_of(path)[0]
   rows = []
   for ev in events_for(vendor, path, records=records, include_input=True,
-                       legacy=legacy, full_task_notifications=not legacy):
+                       legacy=legacy, full_task_notifications=not legacy, queued_prompts=queued_prompts):
     if ev["kind"] == "text":
       text = normalize_fts_text(ev["text"])
     elif ev["kind"] == "tool_call":
@@ -892,12 +915,18 @@ def extract_rows(path, vendor=None, records=None, *, legacy=False):
 
 
 def extract_rows_v1(path, vendor=None, records=None):
-  return extract_rows(path, vendor, records, legacy=True)
+  return extract_rows(path, vendor, records, legacy=True, queued_prompts=False)
+
+
+def extract_rows_v2(path, vendor=None, records=None):
+  return extract_rows(path, vendor, records, queued_prompts=False)
 
 
 # Keep the preceding extractor available when introducing a new version so searches
 # use the same ordinal mapping until the rebuilt database replaces the old one.
-EXTRACTORS = {1: extract_rows_v1, 2: extract_rows}
+EXTRACTORS = {1: extract_rows_v1, 2: extract_rows_v2, 3: extract_rows}
+# These map one source line to its rows independently, so a hit can be re-read without the whole file.
+LINE_EXTRACTORS = tuple(EXTRACTORS.values())
 
 
 def delete_file_messages(db, path_id):
@@ -1874,7 +1903,7 @@ def short_match(text, tokens):
 
 def read_hit_rows(extractor, path, vendor, indexed_size, indexed_inode):
   identity = (indexed_size, indexed_inode)
-  if extractor not in (extract_rows, extract_rows_v1):
+  if extractor not in LINE_EXTRACTORS:
     try:
       _, _, records = read_jsonl_records(path, indexed_identity=identity)
     except OSError:
@@ -1995,7 +2024,7 @@ def seek_ts_spans_pread(fd, size, ts_bytes):
 
 
 def parse_single_line_rows(path, vendor, raw, extractor=extract_rows):
-  if vendor == "cc" and b'"message"' not in raw and b"\\u" not in raw:
+  if vendor == "cc" and b'"message"' not in raw and b"\\u" not in raw and QUEUED_COMMAND_NEEDLE not in raw:
     return []
   obj, valid = parse_json_object(raw.decode("utf-8", errors="replace"))
   if not valid or obj is None:
@@ -2310,7 +2339,7 @@ def search_contentless(db, extractor, args, fts_query, short_tokens):
           continue
         if st.st_ino == indexed_inode and st.st_size == indexed_size and st.st_mtime == indexed_mtime:
           continue
-      if path not in by_path and extractor in (extract_rows, extract_rows_v1) and ts and TS_RAW_RE.match(ts):
+      if path not in by_path and extractor in LINE_EXTRACTORS and ts and TS_RAW_RE.match(ts):
         status, payload = resolve_or_prefilter_hit(
           db, dup_cache, path_id, path, vendor, ordinal, ts, role, short_tokens,
           indexed_mtime, indexed_size, indexed_inode, args.context, full_prefiltered, extractor=extractor,
@@ -2576,7 +2605,7 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
     for t in short_tokens
   ]
   escaped_token = None
-  if extractor in (extract_rows, extract_rows_v1):
+  if extractor in LINE_EXTRACTORS:
     for token, raw in zip(short_tokens, token_bytes_list):
       pattern = non_ascii_token_pattern(token)
       if pattern is not None:

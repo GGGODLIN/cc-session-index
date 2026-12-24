@@ -204,6 +204,75 @@ if __name__ == "__main__":"""
       self.assertIn("updated=0 failed=0 rows=1 ", run_ccsi(home, "index", script=future).stdout)
 
 
+def queued_record(text, kind="human", mode="prompt", ts="2026-10-19T00:00:05Z"):
+  return {"type": "attachment", "timestamp": ts, "sessionId": "busy", "cwd": "/w", "userType": "external",
+          "attachment": {"type": "queued_command", "commandMode": mode, "prompt": text, "origin": {"kind": kind},
+                         "timestamp": "2026-10-19T00:00:03Z"}}
+
+
+def chat_record(role, content, ts):
+  return {"type": role, "timestamp": ts, "sessionId": "busy", "cwd": "/w", "message": {"role": role, "content": content}}
+
+
+class QueuedPromptTest(unittest.TestCase):
+  """Prompts typed while Claude Code is busy are stored as attachments, not as user records."""
+
+  RECORDS = [
+    chat_record("user", "first request", "2026-10-19T00:00:00Z"),
+    chat_record("assistant", [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "ls"}}], "2026-10-19T00:00:01Z"),
+    queued_record("actually stopneedle 先不要"),
+    chat_record("user", [{"type": "tool_result", "tool_use_id": "t", "content": "queued_command in output"}], "2026-10-19T00:00:06Z"),
+    queued_record("peerneedle from another agent", kind="peer"),
+    queued_record("<task-notification>noticeneedle</task-notification>", kind="task-notification", mode="task-notification"),
+    chat_record("assistant", [{"type": "text", "text": "ok, afterneedle"}], "2026-10-19T00:00:08Z"),
+    queued_record([{"type": "text", "text": "blockneedle with an image"}, {"type": "image", "source": {}}], ts="2026-10-19T00:00:09Z"),
+  ]
+
+  def write(self, home):
+    path = home / ".claude/projects/probe/busy.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in self.RECORDS))
+    return path
+
+  def test_search_and_events_return_them_as_user_text(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      self.write(home)
+      run_ccsi(home, "index")
+      for needle in ("stopneedle", "blockneedle"):
+        self.assertIn("[user]", run_ccsi(home, "search", needle).stdout)
+      self.assertIn("ls", run_ccsi(home, "search", "stopneedle", "-C", "1").stdout)
+      self.assertIn("stopneedle", run_ccsi(home, "search", "不要", "--short-scan").stdout)
+      for needle in ("peerneedle", "noticeneedle"):
+        self.assertEqual(run_ccsi(home, "search", needle).stdout.strip(), "(no hits)")
+      for flags in ([], ["--role", "user"], ["--kind", "text"], ["--role", "user", "--kind", "text"],
+                    ["--since", "2026-10-19"], ["--role", "user", "--role", "assistant"]):
+        with self.subTest(flags=flags):
+          events = [json.loads(l) for l in run_ccsi(home, "events", *flags).stdout.splitlines()]
+          typed = [e for e in events if "stopneedle" in e["text"] or "blockneedle" in e["text"]]
+          self.assertEqual([(e["role"], e["kind"], e["session"], e["ts"]) for e in typed],
+                           [("user", "text", "busy", "2026-10-19T00:00:05Z"), ("user", "text", "busy", "2026-10-19T00:00:09Z")])
+          self.assertFalse([e for e in events if "peerneedle" in e["text"] or "noticeneedle" in e["text"]])
+      calls = run_ccsi(home, "events", "--kind", "tool_call").stdout.splitlines()
+      self.assertEqual(len(calls), 1)
+      self.assertEqual(run_ccsi(home, "events", "--role", "assistant", "--kind", "text").stdout.count("\n"), 1)
+
+  def test_index_built_before_the_upgrade_stays_searchable_then_gains_them(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      self.write(home)
+      previous = home / "ccsi-previous.py"
+      src = SCRIPT.read_text()
+      self.assertEqual(src.count("EXTRACTOR_VERSION = 3\n"), 1)
+      previous.write_text(src.replace("EXTRACTOR_VERSION = 3\n", "EXTRACTOR_VERSION = 2\n"))
+      run_ccsi(home, "index", script=previous)
+      self.assertIn(">>>afterneedle<<<", run_ccsi(home, "search", "afterneedle").stdout)
+      self.assertEqual(run_ccsi(home, "search", "stopneedle").stdout.strip(), "(no hits)")
+      run_ccsi(home, "index")
+      self.assertIn(">>>stopneedle<<<", run_ccsi(home, "search", "stopneedle").stdout)
+      self.assertIn(">>>afterneedle<<<", run_ccsi(home, "search", "afterneedle").stdout)
+
+
 class ChangedSearchSourceTest(unittest.TestCase):
   def test_missing_source_does_not_take_a_result_slot(self):
     with tempfile.TemporaryDirectory() as tmp:
@@ -2033,7 +2102,7 @@ class SchemaAndQueryTest(unittest.TestCase):
       post_json = json.loads(run_ccsi(home, "schema", "--json").stdout)
       self.assertTrue(post_json["exists"])
       self.assertEqual(post_json["schema_version"], 3)
-      self.assertEqual(post_json["extractor_version"], 2)
+      self.assertEqual(post_json["extractor_version"], 3)
       self.assertFalse(any("messages_data" in s for s in post_json["ddl"]))
 
     # Legacy v2 index shows upgrade note instead of v3 JOIN notes
