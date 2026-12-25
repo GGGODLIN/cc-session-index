@@ -73,9 +73,9 @@ GROUP BY day ORDER BY day DESC;
 SQL
 ```
 
-After every successful search, `ccsi search` prints one note to stderr: its hits are text matches capped by `-k`, and an empty result does not prove zero calls. To count how often a tool, skill, or command actually ran, filter `ccsi events --kind tool_call --tool <Tool>` (for skills, `--tool Skill` and the `skill` field) instead of counting search hits. stdout is unchanged.
+After every successful search, `ccsi search` prints one note to stderr: its hits are text matches capped by `-k`, and an empty result does not prove zero calls. To count how often a tool, skill, or command actually ran, filter `ccsi events --kind tool_call --tool <Tool>` (for skills, `--tool Skill` and the `skill` field) instead of counting search hits. stdout is unchanged. `--short-scan` reads only the most recent files (`--scan-limit`, default 400); when that leaves files out, stderr says how far back it got. A Codex rollout present under two roots (for example a mirror listed in `extra-roots`) is counted and shown once.
 
-`events` emits `vendor`, `session`, `path`, `ts`, `cwd`, `role`, `kind`, `text` (up to 8,000 characters), and `model`, with `tool` on applicable events. Claude Code adds `agent_type` and `agent_model` for `Agent` calls and `skill` for `Skill` calls. Codex adds `effort`, the subagent's `agent_role` from `session_meta`, and `agent_type` for `spawn_agent`. Codex takes the model from `turn_context` and carries it forward to later events.
+`--since` takes an ISO date (local midnight) or a datetime with a timezone, as `ccsi ls` does. `events` emits `vendor`, `session`, `path`, `ts`, `cwd`, `role`, `kind`, `text` (up to 8,000 characters), and `model`, with `tool` on applicable events. Claude Code adds `agent_type` and `agent_model` for `Agent` calls and `skill` for `Skill` calls. Codex adds `effort`, the subagent's `agent_role` from `session_meta`, and `agent_type` for `spawn_agent`. Codex takes the model from `turn_context` and carries it forward to later events.
 
 ### Storage & Environment Variables
 

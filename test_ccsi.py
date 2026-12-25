@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from contextlib import closing, redirect_stdout
 from importlib.machinery import SourceFileLoader
 import importlib.util
@@ -271,6 +272,69 @@ class QueuedPromptTest(unittest.TestCase):
       run_ccsi(home, "index")
       self.assertIn(">>>stopneedle<<<", run_ccsi(home, "search", "stopneedle").stdout)
       self.assertIn(">>>afterneedle<<<", run_ccsi(home, "search", "afterneedle").stdout)
+
+
+class HonestResultsTest(unittest.TestCase):
+  """Answers that leave something out must say so; the same call must not be counted twice."""
+
+  def test_short_scan_says_how_far_back_it_got(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      for age, name in enumerate(("newest", "middle", "oldest")):
+        path = cc_session(home, name, "記憶 只在最舊" if name == "oldest" else "其他內容")
+        when = datetime(2026, 12, 20, 9, 30).timestamp() - age * 86400
+        os.utime(path, (when, when))
+      run_ccsi(home, "index")
+      cut = run_ccsi(home, "search", "--short-scan", "--scan-limit", "2", "記憶")
+      self.assertEqual(cut.stdout, "(no hits)\n")
+      self.assertIn("covered only the 2 most recently changed of 3 files, back to 2026-12-19 09:30", cut.stderr)
+      for flags in (("--scan-limit", "3"), ("--scan-limit", "0"), ()):
+        with self.subTest(flags=flags):
+          full = run_ccsi(home, "search", "--short-scan", *flags, "記憶")
+          self.assertIn(">>>記憶<<<", full.stdout)
+          self.assertNotIn("covered only", full.stderr)
+      enough = run_ccsi(home, "search", "--short-scan", "--scan-limit", "2", "-k", "1", "內容")
+      self.assertNotIn("covered only", enough.stderr)
+
+  def test_events_since_starts_at_local_midnight(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      path = home / ".claude/projects/probe/day.jsonl"
+      path.parent.mkdir(parents=True)
+      times = ("2026-12-23T15:59:59.900Z", "2026-12-23T16:00:00.000Z", "2026-12-24T03:00:00.000Z")
+      path.write_text("".join(json.dumps(chat_record("user", ts, ts)) + "\n" for ts in times))
+      env = {"TZ": "Asia/Taipei"}
+      def got(since):
+        out = run_ccsi(home, "events", "--since", since, extra_env=env).stdout
+        return [json.loads(l)["ts"] for l in out.splitlines()]
+      self.assertEqual(got("2026-12-24"), list(times[1:]))
+      self.assertEqual(got("2026-12-24T00:00:00Z"), list(times[2:]))
+      for bad in ("7d", "2026-12-24T10:00:00"):
+        self.assertEqual(run_ccsi(home, "events", "--since", bad, check=False).returncode, 2)
+
+  def test_mirrored_codex_rollout_counts_once(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp)
+      mirror_root = home / "mirror"
+      config = home / "config/cc-session-index/extra-roots"
+      config.parent.mkdir(parents=True)
+      config.write_text(f"codex {mirror_root}\n")
+      env = {"XDG_CONFIG_HOME": str(home / "config"), "CODEX_HOME": str(home / "codex")}
+      both = Path("2026/12/01/rollout-both.jsonl")
+      only = Path("2026/12/01/rollout-mirror-only.jsonl")
+      write_codex_rollout(home / "codex/sessions" / both, user_text="sharedneedle 鏡像")
+      write_codex_rollout(mirror_root / both, user_text="sharedneedle 鏡像")
+      write_codex_rollout(mirror_root / only, "01a0bbbb-0000-7000-8000-000000000003", user_text="sharedneedle 鏡像")
+      run_ccsi(home, "index", extra_env=env)
+      for query in (("sharedneedle",), ("鏡像", "--short-scan")):
+        with self.subTest(query=query):
+          hits = [l for l in run_ccsi(home, "search", *query, "-k", "2", extra_env=env).stdout.splitlines() if l.startswith("--- ")]
+          self.assertEqual(sorted(Path(l.split("  ")[0].split("] ")[1]).name for l in hits), [both.name, only.name])
+      events = [json.loads(l) for l in run_ccsi(home, "events", "--vendor", "codex", "--role", "user", extra_env=env).stdout.splitlines()]
+      needles = [e["path"] for e in events if "sharedneedle" in e["text"]]
+      self.assertEqual(needles, [str(home / "codex/sessions" / both), str(mirror_root / only)])
+      (home / "codex/sessions" / both).unlink()
+      self.assertIn(both.name, run_ccsi(home, "search", "sharedneedle", extra_env=env).stdout)
 
 
 class ChangedSearchSourceTest(unittest.TestCase):

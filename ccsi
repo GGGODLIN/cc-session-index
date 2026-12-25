@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager
-from datetime import date, datetime, time as datetime_time
+from datetime import date, datetime, time as datetime_time, timezone
 from pathlib import Path
 
 def default_db_dir():
@@ -703,7 +703,7 @@ def events_cc(path, records=None, include_input=False, since="", tool_only=False
     if not isinstance(msg, dict):
       continue
     ts = as_text(obj.get("timestamp", ""))
-    if since and ts and ts[:10] < since:
+    if since and ts and ts[:len(since)] < since:
       continue
     is_meta = bool(obj.get("isMeta") or msg.get("isMeta"))
     origin = obj.get("origin") if isinstance(obj.get("origin"), dict) else {}
@@ -1821,6 +1821,20 @@ def print_hit(path, ts, role, snippet):
   print(snippet.replace("\n", " ")[:500])
 
 
+class ShownRollouts:
+  """Keeps a mirrored Codex rollout from repeating a hit that was already printed from its other copy."""
+
+  def __init__(self):
+    self._shown = set()
+
+  def repeats(self, vendor, path, ordinal):
+    return vendor == "codex" and (os.path.basename(path), ordinal) in self._shown
+
+  def add(self, vendor, path, ordinal):
+    if vendor == "codex":
+      self._shown.add((os.path.basename(path), ordinal))
+
+
 def print_context(marker, ts, role, text):
   print(f"  {marker} [{role} {ts}] {text.replace(chr(10), ' ')[:300]}")
 
@@ -2322,12 +2336,15 @@ def search_contentless(db, extractor, args, fts_query, short_tokens):
   by_path = {}
   full_prefiltered = set()
   dup_cache = {}
+  shown = ShownRollouts()
   found = 0
   with closing(sqlite3.connect(":memory:")) as temp:
     temp.execute("CREATE VIRTUAL TABLE excerpts USING fts5(text, tokenize='trigram')")
     candidates = None
     for i, hit in enumerate(hits):
       path_id, path, vendor, ordinal, ts, role, indexed_mtime, indexed_size, indexed_inode = hit
+      if shown.repeats(vendor, path, ordinal):
+        continue
       # Don't pay for a vocabulary scan when the top few hits suffice.
       if i == 64 and len(short_tokens) >= 2:
         candidates = mixed_short_candidates(db, short_tokens)
@@ -2355,6 +2372,7 @@ def search_contentless(db, extractor, args, fts_query, short_tokens):
           if snippet is None:
             continue
           print_hit(path, ts, role, snippet)
+          shown.add(vendor, path, ordinal)
           if args.context > 0:
             for adjacent, _, cts, crole in before_rows:
               print_context("-", cts, crole, adjacent)
@@ -2379,6 +2397,7 @@ def search_contentless(db, extractor, args, fts_query, short_tokens):
       if snippet is None:
         continue
       print_hit(path, ts, role, snippet)
+      shown.add(vendor, path, ordinal)
       if args.context > 0:
         for adjacent, _, cts, crole in rows[max(0, ordinal - args.context):ordinal]:
           print_context("-", cts, crole, adjacent)
@@ -2591,15 +2610,16 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
     return 0
   filters, params = path_filters(args, "paths.path", db=db, vendor_column="paths.vendor")
   sql = (
-    "SELECT paths.path, paths.vendor, files.size, files.ino "
+    "SELECT paths.path, paths.vendor, files.size, files.ino, files.mtime "
     "FROM paths JOIN files USING (path_id) WHERE 1=1" + filters
     + " ORDER BY files.mtime DESC"
   )
   if args.scan_limit < 0:
     sys.exit("query error: --scan-limit must be >= 0")
+  scan_params = list(params)
   if args.scan_limit > 0:
     sql += " LIMIT ?"
-    params.append(args.scan_limit)
+    scan_params.append(args.scan_limit)
   token_bytes_list = [
     t.translate(SQLITE_LIKE_FOLD).encode("utf-8")
     for t in short_tokens
@@ -2611,19 +2631,23 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
       if pattern is not None:
         escaped_token = (raw, pattern)
         break
-  found = 0
-  for path, vendor, indexed_size, indexed_inode in db.execute(sql, params):
+  shown = ShownRollouts()
+  found = scanned = 0
+  oldest = None
+  for path, vendor, indexed_size, indexed_inode, oldest in db.execute(sql, scan_params):
+    scanned += 1
     if not file_may_contain_tokens(path, indexed_size, indexed_inode, token_bytes_list, escaped_token=escaped_token):
       continue
     rows = read_hit_rows(extractor, path, vendor, indexed_size, indexed_inode)
     for ordinal in range(len(rows) - 1, -1, -1):
       text, _, ts, role = rows[ordinal]
-      if not short_match(text, short_tokens):
+      if not short_match(text, short_tokens) or shown.repeats(vendor, path, ordinal):
         continue
       snip = short_snippet_for(text, short_tokens)
       if snip is None:
         continue
       print_hit(path, ts, role, snip)
+      shown.add(vendor, path, ordinal)
       if args.context > 0:
         for adjacent, _, cts, crole in rows[max(0, ordinal - args.context):ordinal]:
           print_context("-", cts, crole, adjacent)
@@ -2633,6 +2657,12 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
       found += 1
       if found == args.k:
         return found
+  if scanned and scanned == args.scan_limit:
+    total = db.execute("SELECT count(*) FROM paths JOIN files USING (path_id) WHERE 1=1" + filters, params).fetchone()[0]
+    if total > scanned:
+      print(f"ccsi: --short-scan covered only the {scanned:,} most recently changed of {total:,} files, back to "
+            f"{datetime.fromtimestamp(oldest):%Y-%m-%d %H:%M}; older sessions were NOT searched. Use a term of 3+ "
+            "characters, or --scan-limit 0 to scan everything (slow).", file=sys.stderr)
   return found
 
 
@@ -2842,7 +2872,7 @@ def _emit_events_files(files, write_bytes, since, kinds, roles, tool_only, tool_
   for vendor, p, _sz in files:
     try:
       for ev in events_for(vendor, p, since=since, tool_only=tool_only, kinds=kinds, roles=roles):
-        if since and ev["ts"] and ev["ts"][:10] < since:
+        if since and ev["ts"] and ev["ts"][:len(since)] < since:
           continue
         if kinds and ev["kind"] not in kinds:
           continue
@@ -2988,7 +3018,8 @@ def _run_events_parallel(files, total_bytes, out_buf, since, kinds, roles, tool_
 
 
 def cmd_events(args):
-  since = args.since or ""
+  # Event timestamps are UTC; compare them with the requested instant, not with a bare date.
+  since = "" if args.since is None else datetime.fromtimestamp(args.since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
   kinds = set(args.kind) if args.kind else None
   roles = set(args.role) if args.role else None
   exclude_subagents = bool(args.exclude_subagents)
@@ -2997,8 +3028,13 @@ def cmd_events(args):
   out_buf = getattr(out, "buffer", None)
   files = []
   total_bytes = 0
+  seen_rollouts = set()
   for vendor, p in iter_files(set(args.vendor or VENDORS), exclude_subagents=exclude_subagents):
-    if args.session and args.session not in os.path.basename(p):
+    name = os.path.basename(p)
+    if args.session and args.session not in name:
+      continue
+    # A mirror registered as an extra root holds the same rollouts; default roots come first.
+    if vendor == "codex" and name in seen_rollouts:
       continue
     try:
       st = os.stat(p)
@@ -3006,8 +3042,10 @@ def cmd_events(args):
       if not since:
         print(f"skip unreadable file: {p}: {e}", file=sys.stderr)
       continue
-    if since and time.strftime("%Y-%m-%d", time.localtime(st.st_mtime)) < since:
+    if since and st.st_mtime < args.since:
       continue
+    if vendor == "codex":
+      seen_rollouts.add(name)
     files.append((vendor, p, st.st_size))
     total_bytes += st.st_size
 
@@ -3369,7 +3407,7 @@ def main():
   p_search.set_defaults(fn=cmd_search)
   p_events = sub.add_parser("events", help="stream normalized events as JSONL (vendor, session, ts, cwd, role, kind, tool, model, text)")
   p_events.add_argument("--vendor", action="append", choices=VENDORS)
-  p_events.add_argument("--since", help="YYYY-MM-DD; skip files older than this and events before it")
+  p_events.add_argument("--since", type=parse_ls_since, help="skip events before this time (ISO date = local midnight, or timezone-aware datetime)")
   p_events.add_argument("--session", help="substring of the session file name")
   p_events.add_argument("--kind", action="append", choices=("text", "tool_call", "tool_result", "session_meta", "turn_context"))
   p_events.add_argument("--role", action="append", help="only events matching this role (e.g. user, assistant)")
