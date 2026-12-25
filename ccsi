@@ -2575,11 +2575,25 @@ def file_may_contain_tokens(path, indexed_size, indexed_inode, token_bytes_list,
     os.close(fd)
 
 
+def warn_partial_short_scan(scanned, total, oldest):
+  if total > scanned:
+    print(f"ccsi: --short-scan covered only the {scanned:,} most recently changed of {total:,} files, back to "
+          f"{datetime.fromtimestamp(oldest):%Y-%m-%d %H:%M}; older sessions were NOT searched. Use a term of 3+ "
+          "characters, or --scan-limit 0 to scan everything (slow).", file=sys.stderr)
+
+
 def search_short_scan_legacy(db, args, short_tokens, version):
   if args.k == 0:
     return 0
   filters, path_params = path_filters(args, "+path", db=db)
+  coverage = None
   if version == 2 and args.scan_limit > 0:
+    total = db.execute("SELECT count(*) FROM files WHERE 1=1" + filters, path_params).fetchone()[0]
+    scanned, oldest = db.execute(
+      "SELECT count(*), min(mtime) FROM (SELECT mtime FROM files WHERE 1=1" + filters + " ORDER BY mtime DESC LIMIT ?)",
+      [*path_params, args.scan_limit],
+    ).fetchone()
+    coverage = (scanned, total, oldest)
     filters = (
       " AND rowid IN ("
       "SELECT mid FROM (SELECT path FROM files WHERE 1=1" + filters
@@ -2602,6 +2616,8 @@ def search_short_scan_legacy(db, args, short_tokens, version):
         marker = "-" if context_mid < mid else "+" if context_mid > mid else ">"
         print_context(marker, context_ts, context_role, ctext)
     found += 1
+  if coverage and found < args.k:
+    warn_partial_short_scan(*coverage)
   return found
 
 
@@ -2659,10 +2675,7 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
         return found
   if scanned and scanned == args.scan_limit:
     total = db.execute("SELECT count(*) FROM paths JOIN files USING (path_id) WHERE 1=1" + filters, params).fetchone()[0]
-    if total > scanned:
-      print(f"ccsi: --short-scan covered only the {scanned:,} most recently changed of {total:,} files, back to "
-            f"{datetime.fromtimestamp(oldest):%Y-%m-%d %H:%M}; older sessions were NOT searched. Use a term of 3+ "
-            "characters, or --scan-limit 0 to scan everything (slow).", file=sys.stderr)
+    warn_partial_short_scan(scanned, total, oldest)
   return found
 
 

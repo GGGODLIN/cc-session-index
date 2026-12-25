@@ -153,8 +153,10 @@ def test_short_scan_file_budget_applies_to_v2_indexes(short, extra_files, limit)
         build_index(ccsi)
         rebuilt = cli(ccsi, *options, str(limit), short)
     assert unlimited[0] == 0 and unlimited[1].count("--- [cc]") == extra_files, unlimited
-    expected = (0, "(no hits)\n", f"{ccsi.search_note(False, 0)}\n")
-    assert rebuilt == expected
+    assert rebuilt[:2] == (0, "(no hits)\n")
+    assert rebuilt[2].endswith(f"{ccsi.search_note(False, 0)}\n")
+    assert f"covered only the {limit} most recently changed of {extra_files + limit} files" in rebuilt[2]
+    assert "covered only" not in unlimited[2]
     assert bounded == rebuilt
 
 
