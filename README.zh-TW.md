@@ -73,9 +73,9 @@ GROUP BY day ORDER BY day DESC;
 SQL
 ```
 
-每次搜尋成功後，`ccsi search` 會在 stderr 印一行提示：命中是文字比對結果、受 `-k` 上限截斷，沒有命中也不代表從沒呼叫過。要數某個工具、skill 或指令實際跑了幾次，請篩 `ccsi events --kind tool_call --tool <Tool>`（skill 用 `--tool Skill` 加 `skill` 欄位），不要數搜尋命中。stdout 不變。
+每次搜尋成功後，`ccsi search` 會在 stderr 印一行提示：命中是文字比對結果、受 `-k` 上限截斷，沒有命中也不代表從沒呼叫過。要數某個工具、skill 或指令實際跑了幾次，請篩 `ccsi events --kind tool_call --tool <Tool>`（skill 用 `--tool Skill` 加 `skill` 欄位），不要數搜尋命中。stdout 不變。`--short-scan` 只讀最近改過的檔（`--scan-limit`，預設 400 個），有檔沒掃到時，stderr 會說明掃到哪一天為止。同一份 Codex rollout 同時在兩個來源（例如 `extra-roots` 登記的鏡像）時，只計算、顯示一次。
 
-`events` 輸出 `vendor`、`session`、`path`、`ts`、`cwd`、`role`、`kind`、`text`（最多 8,000 字元）和 `model`，適用的事件另帶 `tool`。Claude Code 的 `Agent` 呼叫另帶 `agent_type` 和 `agent_model`，`Skill` 呼叫另帶 `skill`。Codex 另帶 `effort`、取自 `session_meta` 的子 agent `agent_role`，以及 `spawn_agent` 的 `agent_type`。Codex 從 `turn_context` 讀取模型名稱，沿用到後續事件。
+`--since` 接受 ISO 日期（當地午夜）或帶時區的時間，與 `ccsi ls` 相同。`events` 輸出 `vendor`、`session`、`path`、`ts`、`cwd`、`role`、`kind`、`text`（最多 8,000 字元）和 `model`，適用的事件另帶 `tool`。Claude Code 的 `Agent` 呼叫另帶 `agent_type` 和 `agent_model`，`Skill` 呼叫另帶 `skill`。Codex 另帶 `effort`、取自 `session_meta` 的子 agent `agent_role`，以及 `spawn_agent` 的 `agent_type`。Codex 從 `turn_context` 讀取模型名稱，沿用到後續事件。
 
 - 索引預設落點（自動設為目錄 `0700`、檔案 `0600` 私密權限）：
   - macOS：`~/Library/Caches/cc-session-index/index.sqlite`

@@ -233,7 +233,10 @@ def test_events_since_requires_both_file_and_record_dates_to_meet_cutoff(since, 
     with sandbox() as (ccsi, _):
         for index, (mtime_delta, event_delta) in enumerate(pairs):
             file_date = since + timedelta(days=mtime_delta)
-            ts = f"{since + timedelta(days=event_delta)}T00:00:00Z"
+            # An ISO date means local midnight; events are stored in UTC.
+            event_date = since + timedelta(days=event_delta)
+            midnight = time.mktime((event_date.year, event_date.month, event_date.day, 0, 0, 0, 0, 0, -1))
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(midnight))
             text = f"message {index}"
             if vendor == "cc":
                 data = cc_line(text, ts)

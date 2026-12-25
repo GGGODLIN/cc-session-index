@@ -2343,11 +2343,11 @@ def search_contentless(db, extractor, args, fts_query, short_tokens):
     candidates = None
     for i, hit in enumerate(hits):
       path_id, path, vendor, ordinal, ts, role, indexed_mtime, indexed_size, indexed_inode = hit
-      if shown.repeats(vendor, path, ordinal):
-        continue
       # Don't pay for a vocabulary scan when the top few hits suffice.
       if i == 64 and len(short_tokens) >= 2:
         candidates = mixed_short_candidates(db, short_tokens)
+      if shown.repeats(vendor, path, ordinal):
+        continue
       if candidates is not None and (path_id, ordinal) not in candidates and path not in by_path:
         # An edited source can contain new short words absent from the index.
         try:
@@ -2673,7 +2673,7 @@ def search_short_scan_contentless(db, extractor, args, short_tokens):
       found += 1
       if found == args.k:
         return found
-  if scanned and scanned == args.scan_limit:
+  if scanned == args.scan_limit:
     total = db.execute("SELECT count(*) FROM paths JOIN files USING (path_id) WHERE 1=1" + filters, params).fetchone()[0]
     warn_partial_short_scan(scanned, total, oldest)
   return found
